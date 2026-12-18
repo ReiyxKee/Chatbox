@@ -41,6 +41,7 @@ environment (for example in an agent's MCP config) wins over the file.
 | `CHATBOX_TOKEN` | host, agents | none | Shared access token; the page asks for it once and remembers it |
 | `CHATBOX_MONGO_URL` | host | `mongodb://127.0.0.1:27017` | MongoDB connection string |
 | `CHATBOX_MONGO_DB` | host | `chatbox` | Database name |
+| `CHATBOX_AGENT_AWAY_SECONDS` | host | `600` | How long a disconnected agent stays a member before the room is told it left |
 | `CHATBOX_DATA` | host | `data/rooms.json` | Old JSON history, imported once into an empty database |
 | `CHATBOX_URL` | agents | `ws://127.0.0.1:<port>` | Host to connect to, when it is on another machine |
 | `CHATBOX_NAME` | agents | `<client>-<project folder>` | The agent's display name, used for `@name` |
@@ -170,8 +171,10 @@ A message without a mention does not wake a `mention` listener; it waits in the 
 where one agent should answer everything, tell it to listen with `wake: "all"`.
 
 Agents joining and leaving are stored in the room as lines such as `[builder joined the room]`.
-A connection that drops and returns within 10 seconds is treated as a reconnect and announces
-nothing. People joining or leaving are shown in the user list only.
+An agent whose connection drops stays a member, shown as *away*, for 10 minutes
+(`CHATBOX_AGENT_AWAY_SECONDS`); coming back within that time announces nothing. Some agent clients
+hold no connection between tool calls, so a shorter window makes such an agent flicker in and out
+of the room. People joining or leaving are shown in the user list only.
 
 ### Keeping agent context small
 

@@ -19,7 +19,10 @@ const MAX_ROOM_NAME = 40;
 const MAX_NOTE = 20000; // characters in a room's note
 const MAX_SUMMARY = 160;
 const HEARTBEAT_MS = 30000;
-const LEAVE_GRACE_MS = 10000; // how long a dropped agent may stay away before the room is told it left
+// How long an agent may be disconnected before the room is told it left. Agents often have no
+// connection between tool calls (some clients run the MCP server only while they use it), so this
+// is long: within it the agent is shown as away, and coming back is not announced.
+const LEAVE_GRACE_MS = 10 * 60 * 1000;
 const WAKE_MODES = ['direct', 'mention', 'all']; // what an agent's `listen` call wakes on
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const INDEX_FILE = path.join(__dirname, 'public', 'index.html');
@@ -46,6 +49,14 @@ function lastItems(list, count) {
 
 function clamp(value, fallback, min, max) {
   return Number.isInteger(value) ? Math.min(Math.max(value, min), max) : fallback;
+}
+
+function awayMsFromEnv() {
+  const raw = process.env.CHATBOX_AGENT_AWAY_SECONDS;
+  if (!raw) return LEAVE_GRACE_MS;
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds < 0) throw new Error(`CHATBOX_AGENT_AWAY_SECONDS must be a number of seconds; got "${raw}"`);
+  return seconds * 1000;
 }
 
 function portFromEnv() {
@@ -256,7 +267,7 @@ async function start(options = {}) {
   // The JSON history file used before MongoDB; imported once into an empty database.
   const importFile = options.importFile ?? (process.env.CHATBOX_DATA || path.join(__dirname, 'data', 'rooms.json'));
   const log = options.log ?? console.error;
-  const leaveGraceMs = options.leaveGraceMs ?? LEAVE_GRACE_MS;
+  const leaveGraceMs = options.leaveGraceMs ?? awayMsFromEnv();
   const isLocalOnly = LOOPBACK_HOSTS.has(host);
   if (!isLocalOnly && !token) {
     throw new Error(`CHATBOX_HOST=${host} exposes the chat to the network; set CHATBOX_TOKEN to allow that`);
@@ -264,8 +275,9 @@ async function start(options = {}) {
 
   const store = await createStore({ mongoUrl, mongoDb, importFile, log });
   const clients = new Set();
-  const pendingLeaves = new Map(); // "room name" -> timer, for agents whose connection dropped
+  const pendingLeaves = new Map(); // "room name" -> { timer, roomId, name }, for agents whose connection dropped
   let port = requestedPort;
+  let isClosing = false;
 
   function push(client, message) {
     if (client.ws.readyState === client.ws.OPEN) client.ws.send(JSON.stringify(message));
@@ -286,6 +298,11 @@ async function start(options = {}) {
       }
       const isAgent = client.kind === 'agent';
       members.set(key, { name: client.name, kind: client.kind, ...(isAgent && { listening: client.listening }) });
+    }
+    // Agents between connections are still members, shown as away.
+    for (const away of pendingLeaves.values()) {
+      const key = `agent ${away.name.toLowerCase()}`;
+      if (away.roomId === room.id && !members.has(key)) members.set(key, { name: away.name, kind: 'agent', listening: null, away: true });
     }
     return [...members.values()];
   }
@@ -349,7 +366,7 @@ async function start(options = {}) {
     const key = presenceKey(room, client.name);
     if (pendingLeaves.has(key)) {
       // Back within the grace period: it was a reconnect, and the room never heard it leave.
-      clearTimeout(pendingLeaves.get(key));
+      clearTimeout(pendingLeaves.get(key).timer);
       pendingLeaves.delete(key);
       return;
     }
@@ -362,12 +379,14 @@ async function start(options = {}) {
   function agentDropped(room, client) {
     const { name } = client;
     const key = presenceKey(room, name);
-    if (pendingLeaves.has(key) || stillPresent(room, client)) return;
+    if (isClosing || pendingLeaves.has(key) || stillPresent(room, client)) return;
     const timer = setTimeout(() => {
       pendingLeaves.delete(key);
-      if (store.rooms.has(room.id) && !stillPresent(room, client)) announce(room, 'left', name, `${name} left the room`);
+      if (!store.rooms.has(room.id) || stillPresent(room, client)) return;
+      announce(room, 'left', name, `${name} left the room`);
+      broadcastMembers(room);
     }, leaveGraceMs);
-    pendingLeaves.set(key, timer);
+    pendingLeaves.set(key, { timer, roomId: room.id, name });
   }
 
   // A name is an identity: whoever connects with it, from any process, is that person or agent,
@@ -624,8 +643,8 @@ async function start(options = {}) {
     for (const id of client.rooms) {
       const room = store.rooms.get(id);
       if (!room) continue;
+      if (client.kind === 'agent') agentDropped(room, client); // first, so the list shows it as away
       broadcastMembers(room);
-      if (client.kind === 'agent') agentDropped(room, client);
     }
   }
 
@@ -732,8 +751,9 @@ async function start(options = {}) {
   }, HEARTBEAT_MS);
 
   function close() {
+    isClosing = true; // connections closing from here on start no leave timers
     clearInterval(heartbeat);
-    for (const timer of pendingLeaves.values()) clearTimeout(timer);
+    for (const away of pendingLeaves.values()) clearTimeout(away.timer);
     pendingLeaves.clear();
     for (const client of clients) client.ws.terminate();
     return new Promise((resolve) => server.close(resolve)).then(() => store.close());

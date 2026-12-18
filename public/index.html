@@ -421,12 +421,14 @@ function renderMembers() {
 
     const status = document.createElement('span');
     status.className = 'state';
-    if (isAgent) status.textContent = member.listening ? 'listening' : 'not listening';
+    if (isAgent) status.textContent = member.away ? 'away' : member.listening ? 'listening' : 'not listening';
 
     const button = document.createElement('button');
     button.append(dot, who, status);
     if (isAgent) {
-      button.title = member.listening
+      button.title = member.away
+        ? 'Not connected right now; it is still a member and sees what it missed when it returns'
+        : member.listening
         ? LISTENING_HINTS[member.listening]
         : 'Not waiting on the room right now; it sees new messages at its next check';
     }

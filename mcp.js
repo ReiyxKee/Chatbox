@@ -379,7 +379,7 @@ function formatMembers(room) {
   const others = room.members.filter((member) => !(member.kind === 'agent' && member.name === session.name));
   const labels = others.map((member) => {
     if (member.kind !== 'agent') return member.name;
-    return `${member.name}[${member.listening ? 'listening' : 'agent'}]`;
+    return `${member.name}[${member.away ? 'away' : member.listening ? 'listening' : 'agent'}]`;
   });
   return labels.join(', ') || 'nobody else';
 }

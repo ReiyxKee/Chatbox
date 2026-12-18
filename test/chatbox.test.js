@@ -465,7 +465,7 @@ test('an agent that reconnects keeps its name and is not announced again', async
   await bot.tool('join', { room: room.id }); // seq 1: [builder joined the room]
 
   proxy.cut();
-  await alice.until('members', (event) => event.members.length === 1); // the host saw it drop
+  await alice.until('members', (event) => event.members.some((member) => member.name === 'builder' && member.away)); // the host saw it drop
   assert.equal(await alice.say(room.id, '@builder still there?'), 2);
   assert.equal((await bot.tool('listen', { timeout: 8 })).text, '#general\n2 alice: @builder still there?');
   assert.match((await bot.tool('join')).text, /^you are builder \|/);
@@ -668,4 +668,31 @@ test('the room note keeps agents in sync', async (t) => {
     (await late.tool('join', { room: room.id })).text,
     /\n#general note rev 3, by other .*:\nGoal: ship v1\nStatus: parser in progress \(other\)\nDecision: JSON over YAML$/,
   );
+});
+
+test('an agent with no connection between tool calls stays in the room, shown as away', async (t) => {
+  const host = await startHost({ port: 0, mongoDb: tempDb(), leaveGraceMs: 3000 });
+  t.after(() => host.close());
+  const alice = await human(host.port, 'alice');
+  t.after(() => alice.close());
+  alice.send({ t: 'join', room: 'general' });
+  const { room } = await alice.next('joined');
+
+  const listener = await agent(host.port, { CHATBOX_NAME: 'claude' });
+  await listener.tool('join', { room: room.id }); // seq 1
+  const woken = listener.tool('listen', { timeout: 20 });
+  await alice.listeningModeOf('claude', 'mention');
+  await alice.say(room.id, '@claude status?'); // seq 2
+  assert.equal((await woken).text, '#general\n2 alice: @claude status?');
+  listener.close(); // its client drops the server once the call returns
+
+  const away = await alice.until('members', (event) => event.members.some((member) => member.name === 'claude' && member.away));
+  assert.deepEqual(away.members.find((member) => member.name === 'claude'), { name: 'claude', kind: 'agent', listening: null, away: true });
+  await new Promise((resolve) => setTimeout(resolve, 1000)); // thinking, with no connection
+
+  const replier = await agent(host.port, { CHATBOX_NAME: 'claude' });
+  t.after(() => replier.close());
+  assert.equal((await replier.tool('send', { text: 'all good' })).text, 'sent 3 to #general'); // it resumed the room by itself
+  const history = (await replier.tool('read', { before: 10 })).text;
+  assert.equal(history, '#general (history)\n1 [claude joined the room]\n2 alice: @claude status?\n3 claude: all good');
 });
