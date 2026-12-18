@@ -5,6 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
@@ -191,22 +192,71 @@ test('rooms can be created, renamed and deleted', async (t) => {
   assert.deepEqual(list.rooms.map((entry) => entry.name), ['general']);
 });
 
-test('other origins and wrong tokens are refused', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile(), token: 'secret' });
+function getPage(port) {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: '/' }, (res) => {
+      let body = '';
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => resolve(body));
+    }).on('error', reject);
+  });
+}
+
+test('without a token only pages served by this machine may connect', async (t) => {
+  const refusals = [];
+  const host = await start({ port: 0, dataFile: tempDataFile(), log: (line) => refusals.push(line) });
   t.after(() => host.close());
 
-  await assert.rejects(human(host.port, 'eve', { query: '?token=secret', headers: { origin: 'http://evil.example' } }), /403/);
-  await assert.rejects(human(host.port, 'eve', { query: '?token=wrong' }), /403/);
-  await assert.rejects(human(host.port, 'eve', { query: '?token=secret', headers: { host: 'evil.example' } }), /403/);
+  await assert.rejects(human(host.port, 'eve', { headers: { origin: 'http://evil.example' } }), /403/);
+  await assert.rejects(human(host.port, 'eve', { headers: { host: 'chat.example' } }), /403/);
+  assert.equal(refusals.length, 2);
+  assert.match(refusals[1], /refused a connection: addressed as "chat\.example", but without CHATBOX_TOKEN only this machine may connect/);
 
-  const sameOrigin = { origin: `http://127.0.0.1:${host.port}` };
-  const alice = await human(host.port, 'alice', { query: '?token=secret', headers: sameOrigin });
+  const alice = await human(host.port, 'alice', { headers: { origin: `http://127.0.0.1:${host.port}` } });
   t.after(() => alice.close());
+  assert.match(await getPage(host.port), /<meta name="chatbox-token" content="none">/);
+});
+
+test('with a token, the token alone decides, even behind a proxy under another name', async (t) => {
+  const refusals = [];
+  const host = await start({ port: 0, dataFile: tempDataFile(), token: 'secret', log: (line) => refusals.push(line) });
+  t.after(() => host.close());
+
+  await assert.rejects(human(host.port, 'eve'), /403/);
+  await assert.rejects(human(host.port, 'eve', { query: '?token=wrong' }), /403/);
+  assert.deepEqual(refusals, ['chatbox: refused a connection: missing or wrong access token']); // logged once
+
+  // a proxy that keeps the public name as Host, and one that rewrites Host to its upstream
+  const viaDomain = { host: 'chat.example', origin: 'http://chat.example' };
+  const viaRewritingProxy = { host: `127.0.0.1:${host.port}`, origin: 'https://chat.example' };
+  const alice = await human(host.port, 'alice', { query: '?token=secret', headers: viaDomain });
+  const bob = await human(host.port, 'bob', { query: '?token=secret', headers: viaRewritingProxy });
+  t.after(() => [alice, bob].forEach((client) => client.close()));
+  assert.match(await getPage(host.port), /<meta name="chatbox-token" content="required">/);
 
   // an agent presents the token from its environment
   const bot = await agent(host.port, { CHATBOX_TOKEN: 'secret' });
   t.after(() => bot.close());
   assert.match((await bot.tool('join', { room: 'general' })).text, /^joined #general/);
+});
+
+test('every local address of the page leads to the bound one', async (t) => {
+  const host = await start({ port: 0, dataFile: tempDataFile() });
+  t.after(() => host.close());
+  const get = (hostHeader, pathAndQuery = '/') => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: host.port, path: pathAndQuery, headers: { host: hostHeader } }, (res) => {
+      res.resume();
+      resolve({ status: res.statusCode, location: res.headers.location });
+    }).on('error', reject);
+  });
+
+  assert.deepEqual(await get(`127.0.0.1:${host.port}`), { status: 200, location: undefined });
+  assert.deepEqual(await get(`localhost:${host.port}`, '/?token=abc'), {
+    status: 302,
+    location: `http://127.0.0.1:${host.port}/?token=abc`,
+  });
+  assert.equal((await get(`[::1]:${host.port}`)).status, 302);
+  assert.equal((await get('chat.example')).status, 200); // not ours to redirect, e.g. a proxy's name
 });
 
 test('binding beyond this machine requires a token', async () => {

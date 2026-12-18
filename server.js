@@ -21,6 +21,8 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const INDEX_FILE = path.join(__dirname, 'public', 'index.html');
 const MCP_FILE = path.join(__dirname, 'mcp.js');
 const ENV_FILE = path.join(__dirname, '.env');
+const TOKEN_META_NONE = '<meta name="chatbox-token" content="none">';
+const TOKEN_META_REQUIRED = '<meta name="chatbox-token" content="required">';
 
 // An error the client caused; its message is sent back to that client.
 class Fail extends Error {}
@@ -122,6 +124,7 @@ async function start(options = {}) {
   const host = options.host ?? (process.env.CHATBOX_HOST || '127.0.0.1');
   const token = options.token ?? (process.env.CHATBOX_TOKEN || '');
   const dataFile = options.dataFile ?? (process.env.CHATBOX_DATA || path.join(__dirname, 'data', 'rooms.json'));
+  const log = options.log ?? console.error;
   const isLocalOnly = LOOPBACK_HOSTS.has(host);
   if (!isLocalOnly && !token) {
     throw new Error(`CHATBOX_HOST=${host} exposes the chat to the network; set CHATBOX_TOKEN to allow that`);
@@ -314,22 +317,44 @@ async function start(options = {}) {
     return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
   }
 
-  // The upgrade check is what keeps other web pages out: a browser always sends Origin, and a
-  // page from another site (or a DNS-rebound hostname) fails these checks even without a token.
+  // Who may open a WebSocket. With a token, the token is the whole answer: whoever holds it is
+  // let in under any hostname, which is what lets a reverse proxy or a domain name sit in front.
+  // Without one the host is local-only and must keep other web pages out by itself: a browser
+  // always sends Origin, and a page from another site (or a DNS-rebound hostname) fails here.
   function refusal(req) {
-    const hostHeader = req.headers.host ?? '';
-    let hostname;
-    try {
-      hostname = new URL(`http://${hostHeader}`).hostname;
-    } catch {
-      return 'bad host header';
+    if (token) {
+      const given = new URL(req.url, 'http://chatbox').searchParams.get('token');
+      return tokenMatches(given) ? null : 'missing or wrong access token';
     }
-    if (isLocalOnly && !LOOPBACK_HOSTS.has(hostname)) return 'host not allowed';
+    const hostHeader = req.headers.host ?? '';
+    const hostname = URL.canParse(`http://${hostHeader}`) ? new URL(`http://${hostHeader}`).hostname : null;
     const origin = req.headers.origin;
     const originHost = origin && URL.canParse(origin) ? new URL(origin).host : null;
-    if (origin && originHost !== hostHeader) return 'cross-origin';
-    if (token && !tokenMatches(new URL(req.url, 'http://chatbox').searchParams.get('token'))) return 'bad token';
+    if (!LOOPBACK_HOSTS.has(hostname) || (origin && originHost !== hostHeader)) {
+      return `addressed as "${hostHeader}"${origin ? ` from ${origin}` : ''}, but without CHATBOX_TOKEN only this machine may connect`;
+    }
     return null;
+  }
+
+  // A refused browser only sees "connection failed", so the reason is logged here: at most once
+  // a minute per reason, since a public host is probed constantly.
+  const refusalLoggedAt = new Map();
+  function logRefusal(reason) {
+    const now = Date.now();
+    if (now - (refusalLoggedAt.get(reason) ?? 0) < 60000) return;
+    refusalLoggedAt.set(reason, now);
+    log(`chatbox: refused a connection: ${reason}`);
+  }
+
+  // A browser keeps saved data (the user's name, read markers) per address. When the host is
+  // local-only, every other loopback alias is sent to the address it is bound to, so the page
+  // has one home and asks for a name once.
+  function boundAddressUrl(req) {
+    if (!isLocalOnly) return null;
+    const boundHostname = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    const requested = URL.canParse(`http://${req.headers.host}`) ? new URL(`http://${req.headers.host}`).hostname : null;
+    if (!LOOPBACK_HOSTS.has(requested) || requested === boundHostname) return null;
+    return `http://${boundHostname}:${port}${req.url}`;
   }
 
   const server = http.createServer((req, res) => {
@@ -338,19 +363,28 @@ async function start(options = {}) {
       res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
       return;
     }
+    const redirect = boundAddressUrl(req);
+    if (redirect) {
+      res.writeHead(302, { location: redirect }).end();
+      return;
+    }
     fs.readFile(INDEX_FILE, (err, page) => {
       if (err) {
         res.writeHead(500, { 'content-type': 'text/plain' }).end('cannot read index.html');
         return;
       }
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' }).end(page);
+      // The page cannot see why a WebSocket was refused, so it is told up front if a token is needed.
+      const html = token ? page.toString().replace(TOKEN_META_NONE, TOKEN_META_REQUIRED) : page;
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' }).end(html);
     });
   });
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
   server.on('upgrade', (req, socket, head) => {
-    if (refusal(req)) {
+    const reason = refusal(req);
+    if (reason) {
+      logRefusal(reason);
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }

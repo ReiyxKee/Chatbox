@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="chatbox-token" content="none">
 <title>Chatbox</title>
 <style>
   :root {
@@ -120,11 +121,25 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const HISTORY_PAGE = 50;
-const serverUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/${location.search}`;
+const TOKEN_REQUIRED = document.querySelector('meta[name="chatbox-token"]').content === 'required';
+
+// A token given in the address is remembered and then removed from it, so later visits and
+// bookmarks work without carrying the token around.
+function initialToken() {
+  const params = new URLSearchParams(location.search);
+  const given = params.get('token');
+  if (!given) return localStorage.getItem('chatbox.token') || '';
+  localStorage.setItem('chatbox.token', given);
+  params.delete('token');
+  const query = params.toString() ? `?${params}` : '';
+  history.replaceState(null, '', location.pathname + query + location.hash);
+  return given;
+}
 
 const state = {
   ws: null,
   name: localStorage.getItem('chatbox.name') || '',
+  token: initialToken(),
   rooms: [],
   current: location.hash.slice(1) || null, // room the user is looking at
   joinedId: null,                          // room this connection has joined
@@ -145,18 +160,35 @@ function setStatus(text) {
   $('status').textContent = text;
 }
 
+function serverUrl() {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const query = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+  return `${scheme}://${location.host}/${query}`;
+}
+
+function askToken() {
+  const token = prompt('Access token for this chatbox')?.trim();
+  if (!token) return;
+  state.token = token;
+  localStorage.setItem('chatbox.token', token);
+}
+
 function connect() {
-  const ws = new WebSocket(serverUrl);
+  const ws = new WebSocket(serverUrl());
   state.ws = ws;
+  let wasGreeted = false;
   ws.onopen = () => send({ t: 'hello', name: state.name, kind: 'human' });
   ws.onmessage = (event) => {
     const message = JSON.parse(event.data);
+    if (message.t === 'hello') wasGreeted = true;
     handlers[message.t]?.(message);
   };
   ws.onclose = () => {
     state.joinedId = null;
     setComposerEnabled(false);
-    setStatus('reconnecting…');
+    // A browser hides why a WebSocket failed; when a token is needed, a wrong one is the usual cause.
+    const isLikelyRefused = TOKEN_REQUIRED && !wasGreeted;
+    setStatus(isLikelyRefused ? 'refused — click to re-enter the access token' : 'reconnecting…');
     setTimeout(connect, 1500);
   };
 }
@@ -362,13 +394,13 @@ function fillConfig() {
   if (!room) return;
   $('cfg-port').textContent = state.port;
   $('cfg-id').textContent = room.id;
-  $('cfg-url').textContent = serverUrl;
+  $('cfg-url').textContent = serverUrl();
   if (document.activeElement !== $('cfg-name')) $('cfg-name').value = room.name;
   $('cfg-members').textContent =
     state.members.map((member) => (member.kind === 'agent' ? `${member.name} (agent)` : member.name)).join(', ') || '—';
   $('cfg-mcp').textContent =
     // Name first: -e takes several values, so a name placed after it is read as another variable.
-    `claude mcp add chatbox --scope user -e CHATBOX_URL=${serverUrl} -- node ${state.mcpFile}`;
+    `claude mcp add chatbox --scope user -e CHATBOX_URL=${serverUrl()} -- node ${state.mcpFile}`;
   $('cfg-tell').textContent = `Join chatbox room ${room.id} and watch it for messages.`;
 }
 
@@ -434,8 +466,16 @@ for (const button of document.querySelectorAll('[data-copy]')) {
   };
 }
 
+if (TOKEN_REQUIRED) {
+  $('status').style.cursor = 'pointer';
+  $('status').onclick = askToken;
+  if (!state.token) askToken();
+}
+
+// Asked once: the answer is saved right away, before the host is even reached.
 if (!state.name) {
   state.name = prompt('Your name')?.trim() || `guest-${Math.random().toString(16).slice(2, 6)}`;
+  localStorage.setItem('chatbox.name', state.name);
 }
 connect();
 </script>

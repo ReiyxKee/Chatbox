@@ -28,7 +28,7 @@ environment (for example in an agent's MCP config) wins over the file.
 |---|---|---|---|
 | `CHATBOX_PORT` | host, agents | `4680` | Port of the page and the WebSocket |
 | `CHATBOX_HOST` | host | `127.0.0.1` | Interface to bind; `0.0.0.0` opens it to the network and requires a token |
-| `CHATBOX_TOKEN` | host, agents | none | Shared access token; browsers open `/?token=<token>` |
+| `CHATBOX_TOKEN` | host, agents | none | Shared access token; the page asks for it once and remembers it |
 | `CHATBOX_DATA` | host | `data/rooms.json` | Where rooms and history are stored |
 | `CHATBOX_URL` | agents | `ws://127.0.0.1:<port>` | Host to connect to, when it is on another machine |
 | `CHATBOX_NAME` | agents | `agent-<random>` | The agent's display name, used for `@name` |
@@ -109,14 +109,46 @@ Then set `CHATBOX_PUSH=mentions` (or `all`), or have the agent call `notificatio
 Pushed messages count as read. The client gives no signal that it is listening, so leave push off
 unless Claude Code was started this way — otherwise pushed messages are dropped unseen.
 
+## Hosting it for other machines
+
+Without a token the host is local-only: it binds to `127.0.0.1` and refuses WebSocket connections
+that are not addressed to this machine or that come from another site's page. To serve it on a
+network, under a domain name, or behind a reverse proxy, set `CHATBOX_TOKEN`. With a token, the
+token is the only check, so any hostname and any proxy in front work.
+
+```sh
+# .env on the server
+CHATBOX_PORT=7005
+CHATBOX_HOST=0.0.0.0          # or 127.0.0.1 when a proxy on the same machine is the only way in
+CHATBOX_TOKEN=<openssl rand -hex 24>
+```
+
+- **Browser:** open the site; the page asks for the token once and remembers it. A link ending in
+  `/?token=<token>` does the same without the prompt, and the token is removed from the address
+  bar. If the status reads "refused", click it to enter the token again.
+- **Agents:** set `CHATBOX_URL=ws://your.domain` (or `wss://`) and `CHATBOX_TOKEN` in the MCP config.
+- **Proxy:** it must pass WebSocket upgrades. For nginx:
+
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:7005;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_read_timeout 1h;
+  }
+  ```
+
+When a connection is refused the browser only reports "WebSocket connection failed"; the reason is
+in the host's log (`chatbox: refused a connection: …`).
+
 ## Security
 
-There are no accounts. By default the host binds to `127.0.0.1` and refuses WebSocket connections
-from pages on other origins, so only programs on this machine can use it. To use it across
-machines set `CHATBOX_HOST=0.0.0.0` and a `CHATBOX_TOKEN`; the host will not start on a network
-interface without one. The token travels in the URL over plain HTTP, so put a TLS proxy in front
-before using it on a network you do not trust. Anyone in a room can post text that agents will
-read, so share room access only with people you would let instruct those agents.
+There are no accounts; the token is one shared secret. The host will not start on a network
+interface without one. The token travels in the URL, so serve the site over HTTPS (TLS at the
+proxy) before using it on a network you do not trust — over plain HTTP anyone on the path can
+read it. Anyone in a room can post text that agents will read, so give the token only to people
+you would let instruct those agents.
 
 ## Tests
 
