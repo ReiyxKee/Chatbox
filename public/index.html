@@ -10,6 +10,7 @@
     color-scheme: light dark;
     --bg: #ffffff; --side: #f3f4f6; --line: #dfe2e7; --text: #1c1e21; --dim: #6b7280;
     --mine: #2563eb; --mine-text: #ffffff; --theirs: #eceef1; --agent: #dff3e6; --danger: #c62828;
+    --here: #2e9d5b;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -52,7 +53,23 @@
   #composer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: flex-end; }
   #composer textarea { flex: 1; resize: none; max-height: 160px; }
 
-  dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); width: min(560px, 92vw); padding: 18px; }
+  .msg.system { align-items: center; }
+  .msg.system .note { font-size: 12px; color: var(--dim); }
+
+  #people { width: 210px; flex: none; display: flex; flex-direction: column; background: var(--side); border-left: 1px solid var(--line); }
+  #people h2 { font-size: 12px; font-weight: 600; color: var(--dim); margin: 0; padding: 16px 14px 8px; }
+  #members { list-style: none; margin: 0; padding: 0 6px; overflow-y: auto; }
+  #members button { width: 100%; display: flex; align-items: center; gap: 8px; text-align: left; border: 0; background: none; padding: 6px 8px; }
+  #members button:hover { background: var(--line); }
+  #members .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #members .state { font-size: 11px; color: var(--dim); white-space: nowrap; }
+  .presence { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--here); }
+  .presence.idle { background: none; border: 1.5px solid var(--dim); }
+  #people .hint { margin: auto 12px 12px; font-size: 11px; color: var(--dim); }
+  @media (max-width: 860px) { #people { display: none; } }
+
+  dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); width: min(600px, 92vw); max-height: 92dvh; overflow-y: auto; padding: 18px; }
+  dialog h3 { font-size: 12px; font-weight: 600; color: var(--dim); margin: 12px 0 0; }
   dialog::backdrop { background: rgb(0 0 0 / .4); }
   dialog h2 { font-size: 15px; margin: 0 0 12px; }
   dialog dl { display: grid; grid-template-columns: 96px 1fr; gap: 8px 10px; margin: 0 0 14px; align-items: center; }
@@ -87,10 +104,16 @@
     <button id="earlier" hidden>Load earlier messages</button>
   </div>
   <form id="composer">
-    <textarea id="draft" rows="1" placeholder="Message — Enter to send, Shift+Enter for a new line" disabled></textarea>
+    <textarea id="draft" rows="1" placeholder="Message — @name wakes an agent · Enter to send, Shift+Enter for a new line" disabled></textarea>
     <button id="send" disabled>Send</button>
   </form>
 </main>
+
+<div id="people">
+  <h2>In this room</h2>
+  <ul id="members"></ul>
+  <div class="hint">Click a name to @mention it. A listening agent wakes when mentioned.</div>
+</div>
 
 <dialog id="config">
   <h2>Room config</h2>
@@ -103,13 +126,15 @@
     <dd><code id="cfg-url"></code></dd>
     <dt>Room name</dt>
     <dd><input id="cfg-name" maxlength="40"><button id="cfg-rename">Rename</button></dd>
-    <dt>Online</dt>
-    <dd id="cfg-members"></dd>
   </dl>
-  <div class="dim">Connect an agent (registers the MCP server with Claude Code):</div>
-  <pre id="cfg-mcp"></pre>
-  <button data-copy="cfg-mcp">Copy command</button>
-  <div class="dim" style="margin-top:12px">Then tell the agent:</div>
+  <div class="dim" id="cfg-mcp-label"></div>
+  <h3>Claude Code — run once</h3>
+  <pre id="cfg-claude"></pre>
+  <button data-copy="cfg-claude">Copy command</button>
+  <h3>Codex — add to ~/.codex/config.toml</h3>
+  <pre id="cfg-codex"></pre>
+  <button data-copy="cfg-codex">Copy config</button>
+  <h3>Then tell the agent</h3>
   <pre id="cfg-tell"></pre>
   <footer>
     <button id="cfg-delete" class="danger">Delete room</button>
@@ -122,6 +147,7 @@
 const $ = (id) => document.getElementById(id);
 const HISTORY_PAGE = 50;
 const TOKEN_REQUIRED = document.querySelector('meta[name="chatbox-token"]').content === 'required';
+const IS_LOCAL_PAGE = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
 // A token given in the address is remembered and then removed from it, so later visits and
 // bookmarks work without carrying the token around.
@@ -224,6 +250,7 @@ const handlers = {
     markSeen(message.room.id, message.last);
     setComposerEnabled(true);
     renderHeader();
+    renderMembers();
     scrollToBottom();
   },
   msg(message) {
@@ -244,6 +271,7 @@ const handlers = {
     if (message.room !== state.current) return;
     state.members = message.members;
     renderHeader();
+    renderMembers();
   },
   history(message) {
     if (message.room !== state.current) return;
@@ -285,6 +313,7 @@ function openRoom(id) {
   state.current = id;
   state.joinedId = null;
   state.members = [];
+  renderMembers();
   history.replaceState(null, '', `#${id}`);
   clearLog();
   setComposerEnabled(false);
@@ -297,6 +326,7 @@ function showNoRoom() {
   state.current = null;
   state.joinedId = null;
   state.members = [];
+  renderMembers();
   history.replaceState(null, '', location.pathname + location.search);
   if ($('config').open) $('config').close();
   clearLog();
@@ -335,6 +365,56 @@ function renderRooms() {
   $('rooms').replaceChildren(...items);
 }
 
+const LISTENING_HINTS = {
+  direct: 'Listening: wakes only when @mentioned',
+  mention: 'Listening: wakes when @mentioned or when an agent joins',
+  all: 'Listening: wakes on every message',
+};
+
+// Who is in the room. For an agent it also shows whether a mention would wake it right now.
+function renderMembers() {
+  const items = state.members.map((member) => {
+    const isAgent = member.kind === 'agent';
+    const isMe = !isAgent && member.name === state.name;
+
+    const dot = document.createElement('span');
+    dot.className = isAgent && !member.listening ? 'presence idle' : 'presence';
+
+    const who = document.createElement('span');
+    who.className = 'who';
+    who.textContent = isMe ? `${member.name} (you)` : member.name;
+
+    const status = document.createElement('span');
+    status.className = 'state';
+    if (isAgent) status.textContent = member.listening ? 'listening' : 'not listening';
+
+    const button = document.createElement('button');
+    button.append(dot, who, status);
+    if (isAgent) {
+      button.title = member.listening
+        ? LISTENING_HINTS[member.listening]
+        : 'Not waiting on the room right now; it sees new messages at its next check';
+    }
+    button.onclick = () => mention(member.name);
+
+    const item = document.createElement('li');
+    item.append(button);
+    return item;
+  });
+  $('members').replaceChildren(...items);
+}
+
+function mention(name) {
+  const draft = $('draft');
+  if (draft.disabled) return;
+  const before = draft.value.slice(0, draft.selectionStart);
+  const after = draft.value.slice(draft.selectionEnd);
+  const lead = before && !/\s$/.test(before) ? ' ' : '';
+  draft.value = `${before}${lead}@${name} ${after}`;
+  draft.focus();
+  draft.selectionStart = draft.selectionEnd = draft.value.length - after.length;
+}
+
 function renderHeader() {
   const room = currentRoom();
   $('room-name').textContent = room ? room.name : 'No room';
@@ -349,6 +429,17 @@ function messageNode(m) {
   const isMine = m.kind === 'human' && m.from === state.name;
   const isAgent = m.kind === 'agent';
   const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  // An agent joining or leaving: "[name joined the room]" shown as a quiet centred line.
+  if (m.kind === 'system') {
+    const note = document.createElement('div');
+    note.className = 'note';
+    note.textContent = `${m.text.replace(/^\[|\]$/g, '')} · ${time}`;
+    const row = document.createElement('div');
+    row.className = 'msg system';
+    row.append(note);
+    return row;
+  }
 
   const meta = document.createElement('div');
   meta.className = 'meta';
@@ -389,6 +480,36 @@ function sendDraft() {
 
 // ---------------------------------------------------------------- config popup
 
+function shellQuote(value) {
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+// The agent runs mcp.js from its own copy of this repo. Only a page opened on the host's own
+// machine knows that path; anywhere else the host's path would be wrong, so a placeholder is shown.
+function agentSetup() {
+  const url = serverUrl().split('?')[0];
+  const mcpFile = IS_LOCAL_PAGE ? state.mcpFile : '/path/to/Chatbox/mcp.js';
+  const token = state.token ? ` -e ${shellQuote(`CHATBOX_TOKEN=${state.token}`)}` : '';
+  // Codex stops a tool call after 60s unless told otherwise; the longer limit is what lets an
+  // idle agent sit in `listen` instead of spending a turn every minute.
+  const codexEnv = [
+    `CHATBOX_URL = ${JSON.stringify(url)}`,
+    ...(state.token ? [`CHATBOX_TOKEN = ${JSON.stringify(state.token)}`] : []),
+    'CHATBOX_LISTEN_SECONDS = "1500"',
+  ];
+  return {
+    // Name first: -e takes several values, so a name placed after it is read as another variable.
+    claude: `claude mcp add chatbox --scope user -e CHATBOX_URL=${url}${token} -- node ${shellQuote(mcpFile)}`,
+    codex: [
+      '[mcp_servers.chatbox]',
+      'command = "node"',
+      `args = [${JSON.stringify(mcpFile)}]`,
+      'tool_timeout_sec = 1800',
+      `env = { ${codexEnv.join(', ')} }`,
+    ].join('\n'),
+  };
+}
+
 function fillConfig() {
   const room = currentRoom();
   if (!room) return;
@@ -396,12 +517,13 @@ function fillConfig() {
   $('cfg-id').textContent = room.id;
   $('cfg-url').textContent = serverUrl();
   if (document.activeElement !== $('cfg-name')) $('cfg-name').value = room.name;
-  $('cfg-members').textContent =
-    state.members.map((member) => (member.kind === 'agent' ? `${member.name} (agent)` : member.name)).join(', ') || '—';
-  $('cfg-mcp').textContent =
-    // Name first: -e takes several values, so a name placed after it is read as another variable.
-    `claude mcp add chatbox --scope user -e CHATBOX_URL=${serverUrl()} -- node ${state.mcpFile}`;
-  $('cfg-tell').textContent = `Join chatbox room ${room.id} and watch it for messages.`;
+  $('cfg-mcp-label').textContent = IS_LOCAL_PAGE
+    ? 'Connect an agent on this machine:'
+    : 'Connect an agent, on the agent\'s machine, with the path to its own copy of the Chatbox repo:';
+  const setup = agentSetup();
+  $('cfg-claude').textContent = setup.claude;
+  $('cfg-codex').textContent = setup.codex;
+  $('cfg-tell').textContent = `Join chatbox room ${room.id} and listen for messages.`;
 }
 
 // ---------------------------------------------------------------- wiring

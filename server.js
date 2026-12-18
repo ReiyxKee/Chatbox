@@ -17,6 +17,8 @@ const MAX_NAME = 32;
 const MAX_ROOM_NAME = 40;
 const SAVE_DELAY_MS = 500;
 const HEARTBEAT_MS = 30000;
+const LEAVE_GRACE_MS = 10000; // how long a dropped agent may stay away before the room is told it left
+const WAKE_MODES = ['direct', 'mention', 'all']; // what an agent's `listen` call wakes on
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const INDEX_FILE = path.join(__dirname, 'public', 'index.html');
 const MCP_FILE = path.join(__dirname, 'mcp.js');
@@ -27,8 +29,9 @@ const TOKEN_META_REQUIRED = '<meta name="chatbox-token" content="required">';
 // An error the client caused; its message is sent back to that client.
 class Fail extends Error {}
 
+// Names are typed after an @ and shown inside [brackets], so they carry neither.
 function cleanName(value) {
-  return String(value ?? '').trim().replace(/\s+/g, '-').slice(0, MAX_NAME);
+  return String(value ?? '').replace(/[@[\]]/g, '').trim().replace(/\s+/g, '-').slice(0, MAX_NAME);
 }
 
 function cleanRoomName(value) {
@@ -100,8 +103,8 @@ function createStore(dataFile) {
     return [...rooms.values()].find((room) => room.name.toLowerCase() === wanted);
   }
 
-  function append(room, from, kind, text) {
-    const message = { seq: ++room.seq, from, kind, text, ts: Date.now() };
+  function append(room, from, kind, text, extra = {}) {
+    const message = { seq: ++room.seq, from, kind, text, ts: Date.now(), ...extra };
     room.msgs.push(message);
     if (room.msgs.length > HISTORY_LIMIT) room.msgs.splice(0, room.msgs.length - HISTORY_LIMIT);
     save();
@@ -125,6 +128,7 @@ async function start(options = {}) {
   const token = options.token ?? (process.env.CHATBOX_TOKEN || '');
   const dataFile = options.dataFile ?? (process.env.CHATBOX_DATA || path.join(__dirname, 'data', 'rooms.json'));
   const log = options.log ?? console.error;
+  const leaveGraceMs = options.leaveGraceMs ?? LEAVE_GRACE_MS;
   const isLocalOnly = LOOPBACK_HOSTS.has(host);
   if (!isLocalOnly && !token) {
     throw new Error(`CHATBOX_HOST=${host} exposes the chat to the network; set CHATBOX_TOKEN to allow that`);
@@ -132,16 +136,25 @@ async function start(options = {}) {
 
   const store = createStore(dataFile);
   const clients = new Set();
+  const pendingLeaves = new Map(); // "room name" -> timer, for agents whose connection dropped
   let port = requestedPort;
 
   function push(client, message) {
     if (client.ws.readyState === client.ws.OPEN) client.ws.send(JSON.stringify(message));
   }
 
+  // One entry per person: a human with several tabs open is still one member.
+  // Agents carry what they are listening for, so others can tell whether an @mention wakes them.
   function membersOf(room) {
-    return [...clients]
-      .filter((client) => client.rooms.has(room.id))
-      .map((client) => ({ name: client.name, kind: client.kind }));
+    const members = new Map();
+    for (const client of clients) {
+      if (!client.rooms.has(room.id)) continue;
+      const key = `${client.kind} ${client.name.toLowerCase()}`;
+      if (members.has(key)) continue;
+      const isAgent = client.kind === 'agent';
+      members.set(key, { name: client.name, kind: client.kind, ...(isAgent && { listening: client.listening }) });
+    }
+    return [...members.values()];
   }
 
   function roomList() {
@@ -161,6 +174,50 @@ async function start(options = {}) {
   function broadcastMembers(room) {
     const message = { t: 'members', room: room.id, members: membersOf(room) };
     for (const client of clients) if (client.rooms.has(room.id)) push(client, message);
+  }
+
+  // Sends a stored message to the room; everyone else learns only that the room moved on.
+  function deliver(room, message, sender) {
+    for (const other of clients) {
+      if (other.rooms.has(room.id)) {
+        push(other, { t: 'msg', room: room.id, m: message, ...(other === sender && { me: 1 }) });
+      } else if (other.name && message.kind !== 'system') {
+        push(other, { t: 'tick', room: room.id, last: message.seq });
+      }
+    }
+  }
+
+  // Agents coming and going are part of the room's history, as lines like "[name joined the room]".
+  // `event` is joined, left or renamed; `name` is the agent it is about.
+  function announce(room, event, name, text, sender) {
+    const message = store.append(room, name, 'system', `[${text}]`, { event });
+    deliver(room, message, sender);
+  }
+
+  function presenceKey(room, name) {
+    return `${room.id} ${name.toLowerCase()}`;
+  }
+
+  function agentArrived(room, client) {
+    const key = presenceKey(room, client.name);
+    if (pendingLeaves.has(key)) {
+      // Back within the grace period: it was a reconnect, and the room never heard it leave.
+      clearTimeout(pendingLeaves.get(key));
+      pendingLeaves.delete(key);
+      return;
+    }
+    announce(room, 'joined', client.name, `${client.name} joined the room`, client);
+  }
+
+  // A dropped connection is usually a reconnect, so the leave is announced only if it lasts.
+  function agentDropped(room, name) {
+    const key = presenceKey(room, name);
+    if (pendingLeaves.has(key)) return;
+    const timer = setTimeout(() => {
+      pendingLeaves.delete(key);
+      if (store.rooms.has(room.id)) announce(room, 'left', name, `${name} left the room`);
+    }, leaveGraceMs);
+    pendingLeaves.set(key, timer);
   }
 
   // Agents are addressed by @name, so an agent never shares a name with anyone connected.
@@ -191,10 +248,31 @@ async function start(options = {}) {
       const wanted = cleanName(req.name);
       if (!wanted) throw new Fail('name required');
       const kind = req.kind === 'agent' ? 'agent' : 'human';
+      // `cid` identifies one agent process. A second connection with the same cid is that process
+      // reconnecting, so its stale connection is closed and the agent keeps its name.
+      client.cid = typeof req.cid === 'string' ? req.cid.slice(0, 64) : null;
+      for (const other of [...clients]) {
+        if (other === client || !client.cid || other.cid !== client.cid) continue;
+        drop(other);
+        other.ws.terminate();
+      }
+      const previousName = client.name;
       client.name = claimName(client, wanted, kind);
       client.kind = kind;
-      for (const id of client.rooms) broadcastMembers(store.rooms.get(id));
+      const isRenamedAgent = kind === 'agent' && previousName && previousName !== client.name;
+      for (const id of client.rooms) {
+        const room = store.rooms.get(id);
+        if (isRenamedAgent) announce(room, 'renamed', client.name, `${previousName} is now ${client.name}`, client);
+        broadcastMembers(room);
+      }
       return { t: 'hello', name: client.name, port, mcp: MCP_FILE, rooms: roomList() };
+    },
+
+    // An agent reports what its current `listen` call wakes on, or null when it is not listening.
+    status(client, req) {
+      client.listening = WAKE_MODES.includes(req.listening) ? req.listening : null;
+      for (const id of client.rooms) broadcastMembers(store.rooms.get(id));
+      return { t: 'status', listening: client.listening };
     },
 
     rooms() {
@@ -239,11 +317,15 @@ async function start(options = {}) {
       room ??= existingRoom(req.room);
       const isNewMember = !client.rooms.has(room.id);
       client.rooms.add(room.id);
-      if (isNewMember) broadcastMembers(room);
       // `after` resumes from a known position; otherwise the caller gets the room's tail.
+      // Taken before the arrival is announced, so an agent is not handed its own join line.
       const msgs = Number.isInteger(req.after)
         ? lastItems(room.msgs.filter((m) => m.seq > req.after), PAGE)
         : lastItems(room.msgs, clamp(req.tail, 50, 0, PAGE));
+      if (isNewMember) {
+        broadcastMembers(room);
+        if (client.kind === 'agent') agentArrived(room, client);
+      }
       return {
         t: 'joined',
         room: { id: room.id, name: room.name },
@@ -257,6 +339,7 @@ async function start(options = {}) {
       const room = joinedRoom(client, req.room);
       client.rooms.delete(room.id);
       broadcastMembers(room);
+      if (client.kind === 'agent') announce(room, 'left', client.name, `${client.name} left the room`);
       return { t: 'left', room: room.id };
     },
 
@@ -266,13 +349,7 @@ async function start(options = {}) {
       if (!text) throw new Fail('empty message');
       if (text.length > MAX_TEXT) throw new Fail(`message too long (${text.length} > ${MAX_TEXT} chars)`);
       const message = store.append(room, client.name, client.kind, text);
-      for (const other of clients) {
-        if (other.rooms.has(room.id)) {
-          push(other, { t: 'msg', room: room.id, m: message, ...(other === client && { me: 1 }) });
-        } else if (other.name) {
-          push(other, { t: 'tick', room: room.id, last: message.seq });
-        }
-      }
+      deliver(room, message, client);
       return { t: 'ack', seq: message.seq };
     },
 
@@ -304,10 +381,12 @@ async function start(options = {}) {
   }
 
   function drop(client) {
-    clients.delete(client);
+    if (!clients.delete(client)) return; // already dropped when its process reconnected
     for (const id of client.rooms) {
       const room = store.rooms.get(id);
-      if (room) broadcastMembers(room);
+      if (!room) continue;
+      broadcastMembers(room);
+      if (client.kind === 'agent') agentDropped(room, client.name);
     }
   }
 
@@ -392,7 +471,7 @@ async function start(options = {}) {
   });
 
   wss.on('connection', (ws) => {
-    const client = { ws, name: null, kind: 'human', rooms: new Set(), alive: true };
+    const client = { ws, name: null, kind: 'human', cid: null, listening: null, rooms: new Set(), alive: true };
     clients.add(client);
     ws.on('pong', () => {
       client.alive = true;
@@ -415,6 +494,8 @@ async function start(options = {}) {
 
   function close() {
     clearInterval(heartbeat);
+    for (const timer of pendingLeaves.values()) clearTimeout(timer);
+    pendingLeaves.clear();
     for (const client of clients) client.ws.terminate();
     store.flush();
     return new Promise((resolve) => server.close(resolve));

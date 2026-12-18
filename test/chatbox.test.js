@@ -6,6 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
@@ -56,6 +57,16 @@ async function human(port, name, { headers, query = '' } = {}) {
       client.send({ t: 'send', room, text });
       return (await client.next('ack')).seq;
     },
+    // Skips received messages of a type until one satisfies the predicate.
+    async until(type, predicate) {
+      for (;;) {
+        const message = await client.next(type);
+        if (predicate(message)) return message;
+      }
+    },
+    message: async (seq) => (await client.until('msg', (event) => event.m.seq === seq)).m,
+    listeningModeOf: (name, mode) => client.until('members', (event) =>
+      event.members.some((member) => member.name === name && member.listening === mode)),
     close: () => ws.close(),
   };
   client.send({ t: 'hello', name, kind: 'human' });
@@ -63,8 +74,9 @@ async function human(port, name, { headers, query = '' } = {}) {
   return client;
 }
 
-async function agent(port, env = {}) {
+async function agent(port, env = {}, { clientName = 'test', cwd } = {}) {
   const child = spawn(process.execPath, [MCP_FILE], {
+    cwd,
     // Empty values keep a developer's own .env from leaking into the agent under test.
     env: {
       ...process.env,
@@ -73,6 +85,7 @@ async function agent(port, env = {}) {
       CHATBOX_TOKEN: '',
       CHATBOX_ROOM: '',
       CHATBOX_PUSH: '',
+      CHATBOX_LISTEN_SECONDS: '',
       ...env,
     },
     stdio: ['pipe', 'pipe', 'inherit'],
@@ -131,7 +144,7 @@ async function agent(port, env = {}) {
   client.init = await client.rpc('initialize', {
     protocolVersion: '2025-06-18',
     capabilities: {},
-    clientInfo: { name: 'test', version: '0' },
+    clientInfo: { name: clientName, version: '0' },
   });
   client.notify('notifications/initialized');
   return client;
@@ -283,7 +296,7 @@ test('history survives a restart', async (t) => {
   assert.deepEqual(joined.msgs.map((m) => m.text), ['remember me']);
 });
 
-test('an agent joins, reads, watches and sends through MCP', async (t) => {
+test('an agent joins, reads, listens and sends through MCP', async (t) => {
   const host = await start({ port: 0, dataFile: tempDataFile() });
   t.after(() => host.close());
   const alice = await human(host.port, 'alice');
@@ -293,7 +306,7 @@ test('an agent joins, reads, watches and sends through MCP', async (t) => {
   assert.equal(bot.init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(bot.init.result.capabilities.experimental, { 'claude/channel': {} });
   const { tools } = (await bot.rpc('tools/list')).result;
-  assert.deepEqual(tools.map((tool) => tool.name), ['join', 'leave', 'send', 'read', 'watch', 'notification']);
+  assert.deepEqual(tools.map((tool) => tool.name), ['join', 'leave', 'send', 'read', 'listen', 'notification']);
 
   assert.match((await bot.tool('read')).text, /no room joined/);
   assert.match((await bot.tool('join')).text, /^you are agent \| rooms:\n[0-9a-f]{8} general: 0 online, 0 msgs$/);
@@ -303,56 +316,150 @@ test('an agent joins, reads, watches and sends through MCP', async (t) => {
   await alice.say(room.id, 'before the agent arrived');
 
   const joined = await bot.tool('join', { room: room.id, name: 'builder' });
-  assert.equal(joined.text, `joined #general (${room.id}) as builder | online: alice | 1 unread`);
-  assert.equal((await bot.tool('notification')).text, '#general 1 unread\npush=off');
+  assert.equal(joined.text, `joined #general (${room.id}) as builder | here: alice | 1 unread`);
+  const arrival = await alice.message(2);
+  assert.deepEqual([arrival.kind, arrival.event, arrival.from, arrival.text], ['system', 'joined', 'builder', '[builder joined the room]']);
+  assert.equal((await bot.tool('notification')).text, '#general 1 unread | here: alice\npush=off');
   assert.equal((await bot.tool('read')).text, '#general\n1 alice: before the agent arrived');
   assert.equal((await bot.tool('read')).text, 'no unread');
 
-  // watch blocks until someone speaks
-  const watching = bot.tool('watch', { timeout: 20 });
+  // listen sleeps through chatter and wakes when the agent is addressed; the room sees its status
+  const listening = bot.tool('listen', { timeout: 20 });
+  await alice.listeningModeOf('builder', 'mention');
+  await alice.say(room.id, 'chatter nobody has to act on');
   await alice.say(room.id, '@builder can you take the parser?');
-  assert.equal((await watching).text, '#general\n2 alice: @builder can you take the parser?');
+  assert.equal((await listening).text, '#general\n3 alice: chatter nobody has to act on\n4 alice: @builder can you take the parser?');
+  await alice.listeningModeOf('builder', null);
 
   // sending reaches the humans, and the agent does not hear its own message back
-  assert.equal((await bot.tool('send', { text: 'on it' })).text, 'sent 3 to #general');
-  let fromBot;
-  do {
-    fromBot = await alice.next('msg');
-  } while (fromBot.m.seq !== 3);
-  assert.deepEqual([fromBot.m.from, fromBot.m.kind, fromBot.m.text], ['builder', 'agent', 'on it']);
-  assert.equal((await bot.tool('watch', { timeout: 0 })).text, 'no new messages in 0s');
+  assert.equal((await bot.tool('send', { text: 'on it' })).text, 'sent 5 to #general');
+  const fromBot = await alice.message(5);
+  assert.deepEqual([fromBot.from, fromBot.kind, fromBot.text], ['builder', 'agent', 'on it']);
+  assert.equal((await bot.tool('listen', { timeout: 0 })).text, 'nothing for you in 0s');
 
-  // mentions-only watch ignores chatter, and the unread footer reports it for free
+  // wake modes: chatter only wakes "all"; @all wakes even "direct"; the footer reports unread for free
   await alice.say(room.id, 'just chatter');
-  await bot.settle('#general 1 unread\npush=off');
-  assert.equal((await bot.tool('watch', { timeout: 0, mentions: true })).text, 'no mentions in 0s | #general 1 unread');
-  assert.equal((await bot.tool('send', { text: 'ack' })).text, 'sent 5 to #general | #general 1 unread');
+  await bot.settle('#general 1 unread | here: alice\npush=off');
+  assert.equal((await bot.tool('listen', { timeout: 0 })).text, 'nothing for you in 0s | #general 1 unread');
+  assert.equal((await bot.tool('send', { text: 'ack' })).text, 'sent 7 to #general | #general 1 unread');
+  assert.equal((await bot.tool('listen', { timeout: 0, wake: 'all' })).text, '#general\n6 alice: just chatter');
   await alice.say(room.id, 'hey @all standup');
-  await bot.settle('#general 2 unread, 1 @you\npush=off');
-  assert.equal(
-    (await bot.tool('watch', { mentions: true })).text,
-    '#general\n4 alice: just chatter\n6 alice: hey @all standup',
-  );
+  await bot.settle('#general 1 unread, 1 @you | here: alice\npush=off');
+  assert.equal((await bot.tool('listen', { wake: 'direct' })).text, '#general\n8 alice: hey @all standup');
+  const badMode = await bot.tool('listen', { wake: 'loud' });
+  assert.deepEqual([badMode.isError, badMode.text], [true, 'expected one of direct, mention, all; got "loud"']);
 
   // history paging and truncation of long messages
-  assert.equal((await bot.tool('read', { before: 3 })).text, '#general (history)\n1 alice: before the agent arrived\n2 alice: @builder can you take the parser?');
+  assert.equal((await bot.tool('read', { before: 3 })).text, '#general (history)\n1 alice: before the agent arrived\n2 [builder joined the room]');
   await alice.say(room.id, 'x'.repeat(2500));
-  await bot.settle('#general 1 unread\npush=off');
+  await bot.settle('#general 1 unread | here: alice\npush=off');
   const cut = (await bot.tool('read')).text;
-  assert.ok(cut.endsWith('…[+500 chars: read before=8 limit=1 full=true]'), cut.slice(-80));
-  const whole = (await bot.tool('read', { before: 8, limit: 1, full: true })).text;
-  assert.equal(whole, `#general (history)\n7 alice: ${'x'.repeat(2500)}`);
+  assert.ok(cut.endsWith('…[+500 chars: read before=10 limit=1 full=true]'), cut.slice(-80));
+  const whole = (await bot.tool('read', { before: 10, limit: 1, full: true })).text;
+  assert.equal(whole, `#general (history)\n9 alice: ${'x'.repeat(2500)}`);
 
   // errors come back as short tool errors
   const missing = await bot.tool('join', { room: 'nope' });
   assert.equal(missing.isError, true);
   assert.equal(missing.text, `no room "nope". rooms: general (${room.id})`);
-  assert.match((await bot.tool('join', { room: 'side', create: true })).text, /^joined #side \([0-9a-f]{8}\) as builder \| online: nobody else \| 0 unread$/);
+  assert.match((await bot.tool('join', { room: 'side', create: true })).text, /^joined #side \([0-9a-f]{8}\) as builder \| here: nobody else \| 0 unread$/);
   assert.match((await bot.tool('send', { text: 'which room?' })).text, /several rooms joined \(general, side\); pass room/);
   assert.equal((await bot.tool('leave', { room: 'side' })).text, 'left #side');
 });
 
-test('a cancelled watch returns nothing and the server stays usable', async (t) => {
+test('agents joining and leaving are announced, and a join wakes listeners', async (t) => {
+  const host = await start({ port: 0, dataFile: tempDataFile(), leaveGraceMs: 80 });
+  t.after(() => host.close());
+  const alice = await human(host.port, 'alice');
+  const builder = await agent(host.port, { CHATBOX_NAME: 'builder' });
+  const reviewer = await agent(host.port, { CHATBOX_NAME: 'reviewer' });
+  const planner = await agent(host.port, { CHATBOX_NAME: 'planner' });
+  t.after(() => [alice, builder, reviewer, planner].forEach((client) => client.close()));
+
+  alice.send({ t: 'join', room: 'general' });
+  const { room } = await alice.next('joined');
+  await builder.tool('join', { room: room.id });
+  assert.equal((await builder.tool('read')).text, 'no unread'); // its own arrival is not handed to it
+
+  // another agent arriving wakes a listener, and sees who is listening
+  const listening = builder.tool('listen', { timeout: 20 });
+  await alice.listeningModeOf('builder', 'mention');
+  assert.equal(
+    (await reviewer.tool('join', { room: room.id })).text,
+    `joined #general (${room.id}) as reviewer | here: alice, builder[listening] | 1 unread`,
+  );
+  assert.equal((await listening).text, '#general\n2 [reviewer joined the room]');
+
+  // "direct" listeners are left alone by arrivals
+  const direct = builder.tool('listen', { wake: 'direct', timeout: 1 });
+  await planner.tool('join', { room: room.id });
+  assert.equal((await direct).text, 'nothing for you in 1s | #general 1 unread');
+
+  // leaving on purpose is announced at once; vanishing is announced after the grace period
+  await reviewer.tool('leave', { room: room.id });
+  assert.equal((await alice.message(4)).text, '[reviewer left the room]');
+  planner.close();
+  const vanished = await alice.message(5);
+  assert.deepEqual([vanished.event, vanished.from, vanished.text], ['left', 'planner', '[planner left the room]']);
+  await builder.settle('#general 3 unread | here: alice\npush=off');
+  assert.equal(
+    (await builder.tool('read')).text,
+    '#general\n3 [planner joined the room]\n4 [reviewer left the room]\n5 [planner left the room]',
+  );
+
+  // people come and go silently, and one person with two tabs is one member
+  const secondTab = await human(host.port, 'alice');
+  secondTab.send({ t: 'join', room: room.id });
+  const view = await secondTab.next('joined');
+  assert.deepEqual(view.members, [{ name: 'alice', kind: 'human' }, { name: 'builder', kind: 'agent', listening: null }]);
+  assert.equal(view.last, 5);
+  secondTab.close();
+});
+
+// Forwards TCP to the host and can cut every connection, to make an agent reconnect.
+function cuttableProxy(targetPort) {
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    const upstream = net.connect(targetPort, '127.0.0.1');
+    for (const end of [socket, upstream]) {
+      sockets.add(end);
+      end.on('error', () => {});
+      end.on('close', () => sockets.delete(end));
+    }
+    socket.pipe(upstream).pipe(socket);
+  });
+  const cut = () => sockets.forEach((socket) => socket.destroy());
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({
+      port: server.address().port,
+      cut,
+      close: () => { cut(); server.close(); },
+    }));
+  });
+}
+
+test('an agent that reconnects keeps its name and is not announced again', async (t) => {
+  const host = await start({ port: 0, dataFile: tempDataFile(), leaveGraceMs: 4000 });
+  t.after(() => host.close());
+  const proxy = await cuttableProxy(host.port);
+  t.after(() => proxy.close());
+  const alice = await human(host.port, 'alice');
+  const bot = await agent(proxy.port, { CHATBOX_NAME: 'builder' });
+  t.after(() => [alice, bot].forEach((client) => client.close()));
+
+  alice.send({ t: 'join', room: 'general' });
+  const { room } = await alice.next('joined');
+  await bot.tool('join', { room: room.id }); // seq 1: [builder joined the room]
+
+  proxy.cut();
+  await alice.until('members', (event) => event.members.length === 1); // the host saw it drop
+  assert.equal(await alice.say(room.id, '@builder still there?'), 2);
+  assert.equal((await bot.tool('listen', { timeout: 8 })).text, '#general\n2 alice: @builder still there?');
+  assert.match((await bot.tool('join')).text, /^you are builder \|/);
+  assert.equal(await alice.say(room.id, 'good'), 3); // no leave or join line was added in between
+});
+
+test('a cancelled listen returns nothing and the server stays usable', async (t) => {
   const host = await start({ port: 0, dataFile: tempDataFile() });
   t.after(() => host.close());
   const bot = await agent(host.port);
@@ -360,36 +467,41 @@ test('a cancelled watch returns nothing and the server stays usable', async (t) 
   await bot.tool('join', { room: 'general' });
 
   let answered = false;
-  bot.rpc('tools/call', { name: 'watch', arguments: { timeout: 30 } }).then(
+  bot.rpc('tools/call', { name: 'listen', arguments: { timeout: 30 } }).then(
     () => { answered = true; },
     () => {}, // the helper's own timeout; expected, since no answer must come
   );
-  const watchId = bot.lastId;
-  bot.notify('notifications/cancelled', { requestId: watchId });
+  const listenId = bot.lastId;
+  bot.notify('notifications/cancelled', { requestId: listenId });
   assert.deepEqual((await bot.rpc('ping')).result, {});
   assert.equal(answered, false);
   assert.equal((await bot.rpc('nope')).error.code, -32601);
 });
 
-test('push mode delivers new messages as channel notifications', async (t) => {
+test('push mode delivers waking messages as channel notifications', async (t) => {
   const host = await start({ port: 0, dataFile: tempDataFile() });
   t.after(() => host.close());
   const alice = await human(host.port, 'alice');
-  const bot = await agent(host.port, { CHATBOX_ROOM: 'general', CHATBOX_NAME: 'builder' });
+  // CHATBOX_PUSH=mentions is the spelling from before wake modes existed
+  const bot = await agent(host.port, { CHATBOX_ROOM: 'general', CHATBOX_NAME: 'builder', CHATBOX_PUSH: 'mentions' });
   t.after(() => [alice, bot].forEach((client) => client.close()));
 
   alice.send({ t: 'join', room: 'general' });
-  const { room } = await alice.next('joined');
-  assert.equal((await bot.tool('notification', { push: 'mentions' })).text, '#general 0 unread\npush=mentions');
+  const { room, members } = await alice.next('joined');
+  // push counts as listening: the room shows the agent as wakeable without a listen call
+  const isShownListening = (list) => list.some((member) => member.name === 'builder' && member.listening === 'mention');
+  if (!isShownListening(members)) await alice.listeningModeOf('builder', 'mention');
+  await bot.settle('#general 0 unread | here: alice\npush=mention');
 
   await alice.say(room.id, 'chatter');
   await alice.say(room.id, '@builder ping');
   const pushed = await bot.nextNotification('notifications/claude/channel');
   assert.deepEqual(pushed.params, {
-    content: '#general\n1 alice: chatter\n2 alice: @builder ping',
+    content: '#general\n2 alice: chatter\n3 alice: @builder ping',
     meta: { room: 'general', room_id: room.id },
   });
   assert.equal((await bot.tool('read')).text, 'no unread');
+  assert.equal((await bot.tool('notification', { push: 'off' })).text, '#general 0 unread | here: alice\npush=off');
   assert.equal((await bot.tool('notification', { push: 'loud' })).isError, true);
 });
 
@@ -398,7 +510,7 @@ test('an agent catches up after the host restarts', async (t) => {
   const first = await start({ port: 0, dataFile });
   const bot = await agent(first.port);
   t.after(() => bot.close());
-  await bot.tool('join', { room: 'general' });
+  await bot.tool('join', { room: 'general' }); // seq 1: [agent joined the room]
   await first.close();
 
   const second = await start({ port: first.port, dataFile });
@@ -406,8 +518,37 @@ test('an agent catches up after the host restarts', async (t) => {
   const alice = await human(second.port, 'alice');
   t.after(() => alice.close());
   alice.send({ t: 'join', room: 'general' });
-  await alice.next('joined');
-  await alice.say('general', 'sent while the agent was offline');
+  const { members } = await alice.next('joined');
+  const isBack = (list) => list.some((member) => member.name === 'agent');
+  if (!isBack(members)) await alice.until('members', (event) => isBack(event.members)); // seq 2: it rejoined the new host
+  await alice.say('general', '@agent sent while you were offline');
 
-  assert.equal((await bot.tool('watch', { timeout: 4 })).text, '#general\n1 alice: sent while the agent was offline');
+  assert.equal((await bot.tool('listen', { timeout: 4 })).text, '#general\n3 alice: @agent sent while you were offline');
+});
+
+test('each agent gets its own name from its client and project folder', async (t) => {
+  const host = await start({ port: 0, dataFile: tempDataFile() });
+  t.after(() => host.close());
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), 'chatbox-projects-'));
+  const folder = (name) => {
+    fs.mkdirSync(path.join(projects, name));
+    return path.join(projects, name);
+  };
+  const unnamed = { CHATBOX_NAME: '' };
+  const whoAmI = async (client) => /^you are (\S+) \|/.exec((await client.tool('join')).text)[1];
+
+  const claude = await agent(host.port, unnamed, { clientName: 'claude-code', cwd: folder('My Project') });
+  const sameProject = await agent(host.port, unnamed, { clientName: 'claude-code', cwd: path.join(projects, 'My Project') });
+  const codex = await agent(host.port, unnamed, { clientName: 'codex-mcp-client', cwd: folder('api') });
+  t.after(() => [claude, sameProject, codex].forEach((client) => client.close()));
+
+  assert.equal(await whoAmI(claude), 'claude-my-project');
+  assert.equal(await whoAmI(sameProject), 'claude-my-project-2'); // a second session in the same folder
+  assert.equal(await whoAmI(codex), 'codex-api');
+
+  // a role name given on join replaces the default, and the room is told
+  await codex.tool('join', { room: 'general' });
+  assert.match((await codex.tool('join', { name: '@Lead Dev' })).text, /^you are Lead-Dev \|/);
+  assert.equal((await claude.tool('join', { room: 'general' })).text.includes('here: Lead-Dev[agent]'), true);
+  assert.equal((await claude.tool('read')).text, '#general\n1 [codex-api joined the room]\n2 [codex-api is now Lead-Dev]');
 });

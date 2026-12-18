@@ -15,17 +15,26 @@ const { version } = require('./package.json');
 const ENV_FILE = path.join(__dirname, '.env');
 if (fs.existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE);
 
-const PUSH_MODES = ['off', 'mentions', 'all'];
+// What wakes a listening agent, from least to most:
+//   direct  - a message that @mentions it or @all
+//   mention - the same, plus another agent joining the room
+//   all     - every message
+const WAKE_MODES = ['direct', 'mention', 'all'];
+const PUSH_MODES = ['off', ...WAKE_MODES];
 const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const JOIN_TAIL = 10; // recent messages handed over as unread when joining
 const UNREAD_CAP = 300;
 const MAX_LINE = 2000; // longer messages are cut unless read with full=true
 const DEFAULT_LIMIT = 30;
 const MAX_LIMIT = 200;
-const DEFAULT_WATCH_SECONDS = 50; // stays under the 60s request timeout common in MCP clients
+// A `listen` that returns with nothing still costs the agent a turn, so it waits as long as the
+// client lets one tool call run: Claude Code allows 30 silent minutes, most others 60 seconds.
+const LONG_LISTEN_SECONDS = 1500;
+const SHORT_LISTEN_SECONDS = 50;
+const MAX_LISTEN_SECONDS = 86400;
 const REQUEST_TIMEOUT_MS = 10000;
 const CONNECT_WAIT_MS = 5000;
-const WATCH_SETTLE_MS = 250; // lets a burst of messages land in one watch result
+const WAKE_SETTLE_MS = 250; // lets a burst of messages land in one listen result
 const PUSH_SETTLE_MS = 1000;
 const PROGRESS_MS = 15000;
 const CANCELLED = Symbol('cancelled');
@@ -34,9 +43,10 @@ const SERVER_URL = serverUrl();
 const DISPLAY_URL = SERVER_URL.split('?')[0]; // never echo a token back to the model
 
 const INSTRUCTIONS =
-  'Chat rooms shared with humans and other agents. join a room (session id or name), then: ' +
-  'watch = wait for new messages, read = unread backlog, send = post, notification = unread counts. ' +
-  'Results are "seq name: text" lines.';
+  'Chat rooms shared with humans and other agents. join a room (session id or name), then call listen: ' +
+  'it waits at no token cost until you are @mentioned or an agent joins, and returns the unread lines. ' +
+  'send = post (@name wakes that agent), read = unread backlog, notification = counts and who is here. ' +
+  'Lines are "seq name: text".';
 
 // CHATBOX_URL, or this machine's host on CHATBOX_PORT; CHATBOX_TOKEN is added when the URL has none.
 function serverUrl() {
@@ -53,17 +63,33 @@ function serverUrl() {
   return url.href;
 }
 
-if (process.env.CHATBOX_PUSH && !PUSH_MODES.includes(process.env.CHATBOX_PUSH)) {
-  console.error(`CHATBOX_PUSH must be one of ${PUSH_MODES.join(', ')}; got "${process.env.CHATBOX_PUSH}"`);
-  process.exit(1);
+function pushFromEnv() {
+  const raw = process.env.CHATBOX_PUSH;
+  if (!raw) return 'off';
+  const mode = raw === 'mentions' ? 'mention' : raw; // the name used before wake modes existed
+  if (PUSH_MODES.includes(mode)) return mode;
+  console.error(`CHATBOX_PUSH must be one of ${PUSH_MODES.join(', ')}; got "${raw}"`);
+  return process.exit(1);
+}
+
+function listenSecondsFromEnv() {
+  const raw = process.env.CHATBOX_LISTEN_SECONDS;
+  if (!raw) return null;
+  const seconds = Number(raw);
+  if (Number.isInteger(seconds) && seconds > 0 && seconds <= MAX_LISTEN_SECONDS) return seconds;
+  console.error(`CHATBOX_LISTEN_SECONDS must be a whole number of seconds up to ${MAX_LISTEN_SECONDS}; got "${raw}"`);
+  return process.exit(1);
 }
 
 const session = {
-  name: process.env.CHATBOX_NAME || `agent-${crypto.randomBytes(2).toString('hex')}`,
-  push: process.env.CHATBOX_PUSH || 'off',
+  clientId: crypto.randomUUID(), // lets the host recognise this process when it reconnects
+  client: 'agent', // short name of the MCP client, learned at initialize
+  name: process.env.CHATBOX_NAME || null, // settled at initialize
+  push: pushFromEnv(),
+  listenSeconds: listenSecondsFromEnv(),
   autoJoin: process.env.CHATBOX_ROOM || null,
-  rooms: new Map(), // id -> { id, name, last, unread, dropped, pushTimer }
-  watchers: new Set(),
+  rooms: new Map(), // id -> { id, name, last, unread, dropped, members, pushTimer }
+  listeners: new Set(),
 };
 
 // ---------------------------------------------------------------- link to the chatbox host
@@ -71,7 +97,24 @@ const session = {
 // A refusal sent by the host, as opposed to a transport failure.
 class HostError extends Error {}
 
-const link = { ws: null, ready: false, retryMs: 1000, nextId: 1, pending: new Map(), readyWaiters: [] };
+const link = {
+  ws: null,
+  isStarted: false,
+  ready: false,
+  retryMs: 1000,
+  nextId: 1,
+  pending: new Map(),
+  readyWaiters: [],
+  reportedListening: null,
+};
+
+// Started once the client has introduced itself, because the agent's default name comes from it.
+function startLink() {
+  if (link.isStarted) return;
+  link.isStarted = true;
+  session.name ??= defaultName();
+  connect();
+}
 
 function connect() {
   const ws = new WebSocket(SERVER_URL);
@@ -93,6 +136,8 @@ function connect() {
 function markReady() {
   link.ready = true;
   link.retryMs = 1000;
+  link.reportedListening = null; // a fresh connection starts as "not listening" on the host
+  reportStatus();
   for (const wake of link.readyWaiters.splice(0)) wake();
 }
 
@@ -107,11 +152,14 @@ function onDisconnect() {
   link.retryMs = Math.min(link.retryMs * 2, 10000);
 }
 
+function hello(name) {
+  return request({ t: 'hello', name, kind: 'agent', cid: session.clientId });
+}
+
 // Re-identifies and catches up every joined room from the last message seen.
 // Uses `request` directly: the link only counts as ready once this and the auto-join are done.
 async function resume() {
-  const hello = await request({ t: 'hello', name: session.name, kind: 'agent' });
-  session.name = hello.name;
+  session.name = (await hello(session.name)).name;
   for (const room of [...session.rooms.values()]) {
     try {
       await request({ t: 'join', room: room.id, after: room.last });
@@ -149,7 +197,7 @@ function online() {
   if (link.ready) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(`chatbox host unreachable at ${DISPLAY_URL}; start it with "npm start" in the Chatbox folder`));
+      reject(new Error(`chatbox host unreachable at ${DISPLAY_URL}; check that it is running and that the token is right`));
     }, CONNECT_WAIT_MS);
     link.readyWaiters.push(() => {
       clearTimeout(timer);
@@ -163,6 +211,7 @@ function receive(message) {
   // the join reply always finds its room.
   if (message.t === 'joined') enterRoom(message);
   else if (message.t === 'msg') onRoomMessage(message);
+  else if (message.t === 'members') applyMembers(message);
   else if (message.t === 'deleted') session.rooms.delete(message.room);
   else if (message.t === 'rooms') applyRoomNames(message.rooms);
 
@@ -174,20 +223,42 @@ function receive(message) {
   else waiting.resolve(message);
 }
 
+// ---------------------------------------------------------------- identity
+
+// "claude-code" -> "claude", "codex-mcp-client" -> "codex".
+function clientLabel(clientInfo) {
+  return String(clientInfo?.name ?? '').toLowerCase().match(/[a-z0-9]+/)?.[0] ?? 'agent';
+}
+
+// Each agent gets its own name without being told one: the client it runs in plus the project
+// folder it was started from, like "claude-chatbox" or "codex-api".
+function defaultName() {
+  const project = path.basename(process.cwd()).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return `${session.client}-${project || crypto.randomBytes(2).toString('hex')}`;
+}
+
+function defaultListenSeconds() {
+  if (session.listenSeconds) return session.listenSeconds;
+  return session.client === 'claude' ? LONG_LISTEN_SECONDS : SHORT_LISTEN_SECONDS;
+}
+
 // ---------------------------------------------------------------- rooms and unread buffers
 
-function enterRoom({ room: info, last, msgs }) {
+function enterRoom({ room: info, last, msgs, members }) {
   const known = session.rooms.get(info.id);
   if (known) {
     // Rejoined after a reconnect: what was missed counts as newly arrived.
     known.name = info.name;
+    known.members = members;
     for (const m of msgs) arrive(known, m);
+    known.last = Math.max(known.last, last);
     return;
   }
   const firstSeq = msgs.length ? msgs[0].seq : last + 1;
-  const room = { id: info.id, name: info.name, last: firstSeq - 1, unread: [], dropped: 0, pushTimer: null };
+  const room = { id: info.id, name: info.name, last: firstSeq - 1, unread: [], dropped: 0, members, pushTimer: null };
   session.rooms.set(room.id, room);
   absorb(room, msgs);
+  room.last = last; // past this agent's own join line, which is never handed to it
 }
 
 function applyRoomNames(list) {
@@ -195,6 +266,11 @@ function applyRoomNames(list) {
     const room = session.rooms.get(entry.id);
     if (room) room.name = entry.name;
   }
+}
+
+function applyMembers({ room: id, members }) {
+  const room = session.rooms.get(id);
+  if (room) room.members = members;
 }
 
 // Adds messages newer than the room's position to its unread buffer; returns the ones added.
@@ -224,13 +300,19 @@ function onRoomMessage({ room: id, m, me }) {
 
 function arrive(room, m) {
   if (!absorb(room, [m]).length) return;
-  wakeWatchers(room, m);
+  wakeListeners(room, m);
   schedulePush(room, m);
 }
 
 function mentionsMe(text) {
   const name = session.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`@(${name}|all)(?![\\w-])`, 'i').test(text);
+}
+
+// Whether a message is worth waking an agent that listens in `mode`.
+function wakes(mode, m) {
+  if (m.kind === 'system') return m.event === 'joined' && mode !== 'direct';
+  return mode === 'all' || mentionsMe(m.text);
 }
 
 function pickRooms(ref) {
@@ -252,6 +334,7 @@ function oneRoom(ref) {
 // ---------------------------------------------------------------- compact text output
 
 function formatMessage(m, full) {
+  if (m.kind === 'system') return `${m.seq} ${m.text}`;
   let text = m.text;
   if (!full && text.length > MAX_LINE) {
     const hidden = text.length - MAX_LINE;
@@ -263,6 +346,16 @@ function formatMessage(m, full) {
 function formatRoom(room, msgs, notes, full) {
   const head = `#${room.name}${notes.length ? ` (${notes.join('; ')})` : ''}`;
   return [head, ...msgs.map((m) => formatMessage(m, full))].join('\n');
+}
+
+// Everyone else in the room. An agent is tagged with whether a mention would wake it right now.
+function formatMembers(room) {
+  const others = room.members.filter((member) => !(member.kind === 'agent' && member.name === session.name));
+  const labels = others.map((member) => {
+    if (member.kind !== 'agent') return member.name;
+    return `${member.name}[${member.listening ? 'listening' : 'agent'}]`;
+  });
+  return labels.join(', ') || 'nobody else';
 }
 
 // Removes up to `limit` unread messages, oldest first, and renders them.
@@ -278,7 +371,7 @@ function takeUnread(room, limit, full) {
 }
 
 function unreadSummary(room) {
-  const mentions = room.unread.filter((m) => mentionsMe(m.text)).length;
+  const mentions = room.unread.filter((m) => m.kind !== 'system' && mentionsMe(m.text)).length;
   return `#${room.name} ${room.unread.length} unread${mentions ? `, ${mentions} @you` : ''}`;
 }
 
@@ -295,23 +388,43 @@ function intArg(value, fallback, min, max) {
   return Math.min(Math.max(number, min), max);
 }
 
-// ---------------------------------------------------------------- watch and push
+function modeArg(value, allowed, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (!allowed.includes(value)) throw new Error(`expected one of ${allowed.join(', ')}; got "${value}"`);
+  return value;
+}
 
-function wakeWatchers(room, m) {
-  for (const watcher of session.watchers) {
-    if (!watcher.roomIds.has(room.id)) continue;
-    if (watcher.mentionsOnly && !mentionsMe(m.text)) continue;
-    watcher.settleTimer ??= setTimeout(watcher.deliver, WATCH_SETTLE_MS);
+// ---------------------------------------------------------------- listen, wake and push
+
+// The widest wake mode in force, from a running listen call or from push; null when neither.
+function currentListening() {
+  const modes = [...session.listeners].map((listener) => listener.mode);
+  if (session.push !== 'off') modes.push(session.push);
+  modes.sort((a, b) => WAKE_MODES.indexOf(b) - WAKE_MODES.indexOf(a));
+  return modes[0] ?? null;
+}
+
+// Tells the host whether this agent is listening, so the room's user list can show it.
+function reportStatus() {
+  const listening = currentListening();
+  if (!link.ready || listening === link.reportedListening) return;
+  link.reportedListening = listening;
+  request({ t: 'status', listening }).catch(() => {}); // cosmetic; a lost update is corrected on the next one
+}
+
+function wakeListeners(room, m) {
+  for (const listener of session.listeners) {
+    if (!listener.roomIds.has(room.id) || !wakes(listener.mode, m)) continue;
+    listener.settleTimer ??= setTimeout(listener.deliver, WAKE_SETTLE_MS);
   }
 }
 
 // Pushes arrive unasked in the agent's context, so they stay off unless a mode is chosen.
 function schedulePush(room, m) {
-  if (session.push === 'off') return;
-  if (session.push === 'mentions' && !mentionsMe(m.text)) return;
+  if (session.push === 'off' || !wakes(session.push, m)) return;
   room.pushTimer ??= setTimeout(() => {
     room.pushTimer = null;
-    if (!room.unread.length) return; // a watch call already returned them
+    if (!room.unread.length) return; // a listen call already returned them
     notify('notifications/claude/channel', {
       content: takeUnread(room, DEFAULT_LIMIT),
       meta: { room: room.name, room_id: room.id },
@@ -319,25 +432,26 @@ function schedulePush(room, m) {
   }, PUSH_SETTLE_MS);
 }
 
-function waitForMessages(rooms, mentionsOnly, seconds, collect, toolCall) {
+function waitForWake(rooms, mode, seconds, collect, toolCall) {
   return new Promise((resolve) => {
-    const watcher = { roomIds: new Set(rooms.map((room) => room.id)), mentionsOnly, settleTimer: null };
+    const listener = { roomIds: new Set(rooms.map((room) => room.id)), mode, settleTimer: null };
     const startedAt = Date.now();
 
     const finish = (result) => {
-      session.watchers.delete(watcher);
-      clearTimeout(watcher.settleTimer);
+      session.listeners.delete(listener);
+      clearTimeout(listener.settleTimer);
       clearTimeout(deadline);
       clearInterval(progress);
+      reportStatus();
       resolve(result);
     };
-    watcher.deliver = () => {
-      watcher.settleTimer = null;
+    listener.deliver = () => {
+      listener.settleTimer = null;
       const text = collect();
       if (text) finish(text);
     };
     const deadline = setTimeout(() => {
-      finish(`no ${mentionsOnly ? 'mentions' : 'new messages'} in ${seconds}s${unreadFooter()}`);
+      finish(`${mode === 'all' ? 'no new messages' : 'nothing for you'} in ${seconds}s${unreadFooter()}`);
     }, seconds * 1000);
     // Progress keeps clients with an idle timeout from abandoning a long wait.
     const progress = toolCall.progressToken === undefined ? null : setInterval(() => {
@@ -349,7 +463,8 @@ function waitForMessages(rooms, mentionsOnly, seconds, collect, toolCall) {
     }, PROGRESS_MS);
 
     toolCall.cancel = () => finish(CANCELLED);
-    session.watchers.add(watcher);
+    session.listeners.add(listener);
+    reportStatus();
   });
 }
 
@@ -371,23 +486,16 @@ const TOOLS = {
       'Join a chat room by session id or name; omit room to list rooms. The latest messages become unread.',
     properties: {
       room: { type: 'string', description: 'session id or room name' },
-      name: { type: 'string', description: 'your display name; others @mention it' },
+      name: { type: 'string', description: 'your display name, e.g. your role; others @mention it' },
       create: { type: 'boolean', description: 'create the room if it does not exist' },
     },
     async run(args) {
-      if (args.name) {
-        const hello = await request({ t: 'hello', name: String(args.name), kind: 'agent' });
-        session.name = hello.name;
-      }
+      if (args.name) session.name = (await hello(String(args.name))).name;
       if (!args.room) return listRooms();
       const ref = String(args.room).trim().replace(/^#/, '');
       const reply = await request({ t: 'join', room: ref, create: args.create === true, tail: JOIN_TAIL });
       const room = session.rooms.get(reply.room.id);
-      const others = reply.members
-        .filter((member) => member.name !== session.name)
-        .map((member) => (member.kind === 'agent' ? `${member.name}(agent)` : member.name));
-      const online = others.join(', ') || 'nobody else';
-      return `joined #${room.name} (${room.id}) as ${session.name} | online: ${online} | ${room.unread.length} unread`;
+      return `joined #${room.name} (${room.id}) as ${session.name} | here: ${formatMembers(room)} | ${room.unread.length} unread`;
     },
   },
 
@@ -405,7 +513,7 @@ const TOOLS = {
   },
 
   send: {
-    description: 'Post a message to a room. Address someone with @name, everyone with @all.',
+    description: 'Post a message to a room. @name wakes that agent, @all wakes everyone.',
     properties: {
       text: { type: 'string' },
       room: { type: 'string', description: 'needed only when in several rooms' },
@@ -442,42 +550,41 @@ const TOOLS = {
     },
   },
 
-  watch: {
+  listen: {
     description:
-      'Wait until a new message arrives in your rooms, then return unread like read. Call again to keep listening.',
+      'Wait, at no token cost, until something needs you; then return unread like read. Use this instead of ' +
+      'polling, and call it again to keep listening. wake: "mention" (default) = you are @mentioned, @all, or ' +
+      'an agent joins; "all" = any message; "direct" = only @you or @all.',
     properties: {
       room: { type: 'string', description: 'default: every joined room' },
-      timeout: { type: 'integer', description: `seconds to wait, default ${DEFAULT_WATCH_SECONDS}` },
-      mentions: { type: 'boolean', description: 'wake only for @you or @all' },
+      wake: { type: 'string', enum: WAKE_MODES },
+      timeout: { type: 'integer', description: 'seconds to wait; the default suits your client' },
     },
     async run(args, toolCall) {
       const rooms = pickRooms(args.room);
-      const seconds = intArg(args.timeout, DEFAULT_WATCH_SECONDS, 0, 3600);
-      const mentionsOnly = args.mentions === true;
-      const isWanted = (room) =>
-        mentionsOnly ? room.unread.some((m) => mentionsMe(m.text)) : room.unread.length > 0;
+      const mode = modeArg(args.wake, WAKE_MODES, 'mention');
+      const seconds = intArg(args.timeout, defaultListenSeconds(), 0, MAX_LISTEN_SECONDS);
+      const hasWake = (room) => room.unread.some((m) => wakes(mode, m));
       const collect = () =>
         rooms
-          .filter((room) => session.rooms.has(room.id) && isWanted(room))
+          .filter((room) => session.rooms.has(room.id) && hasWake(room))
           .map((room) => takeUnread(room, DEFAULT_LIMIT))
           .join('\n');
-      return collect() || waitForMessages(rooms, mentionsOnly, seconds, collect, toolCall);
+      return collect() || waitForWake(rooms, mode, seconds, collect, toolCall);
     },
   },
 
   notification: {
     description:
-      'Unread and @mention counts per joined room, without reading them. `push` sets live delivery of new ' +
-      'messages into this session (works only when the client was started with channels enabled).',
+      'Unread and @mention counts and who is here, per joined room, without reading. `push` sets live delivery ' +
+      'of waking messages into this session (works only when the client was started with channels enabled).',
     properties: { push: { type: 'string', enum: PUSH_MODES } },
     async run(args) {
-      if (args.push !== undefined && args.push !== null) {
-        if (!PUSH_MODES.includes(args.push)) throw new Error(`push must be one of ${PUSH_MODES.join(', ')}`);
-        session.push = args.push;
-      }
+      session.push = modeArg(args.push, PUSH_MODES, session.push);
+      reportStatus();
       const rooms = [...session.rooms.values()];
-      const lines = rooms.length ? rooms.map(unreadSummary) : ['no room joined'];
-      return [...lines, `push=${session.push}`].join('\n');
+      const lines = rooms.map((room) => `${unreadSummary(room)} | here: ${formatMembers(room)}`);
+      return [...(lines.length ? lines : ['no room joined']), `push=${session.push}`].join('\n');
     },
   },
 };
@@ -505,6 +612,8 @@ function rpcError(code, message) {
 }
 
 function initialize(params) {
+  session.client = clientLabel(params?.clientInfo);
+  startLink();
   const requested = params?.protocolVersion;
   return {
     protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
@@ -519,6 +628,7 @@ async function callTool(requestId, params) {
   const toolCall = { progressToken: params._meta?.progressToken, cancel: null };
   inflight.set(requestId, toolCall);
   try {
+    startLink();
     await online(); // every tool answers from a live link, so nothing stale is reported
     const text = await TOOLS[params.name].run(params.arguments ?? {}, toolCall);
     return text === CANCELLED ? CANCELLED : { content: [{ type: 'text', text }] };
@@ -575,5 +685,3 @@ lines.on('line', (line) => {
 });
 lines.on('close', () => process.exit(0));
 process.stdout.on('error', () => process.exit(0)); // the client went away
-
-connect();

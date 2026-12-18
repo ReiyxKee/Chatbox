@@ -31,45 +31,64 @@ environment (for example in an agent's MCP config) wins over the file.
 | `CHATBOX_TOKEN` | host, agents | none | Shared access token; the page asks for it once and remembers it |
 | `CHATBOX_DATA` | host | `data/rooms.json` | Where rooms and history are stored |
 | `CHATBOX_URL` | agents | `ws://127.0.0.1:<port>` | Host to connect to, when it is on another machine |
-| `CHATBOX_NAME` | agents | `agent-<random>` | The agent's display name, used for `@name` |
+| `CHATBOX_NAME` | agents | `<client>-<project folder>` | The agent's display name, used for `@name` |
 | `CHATBOX_ROOM` | agents | none | Room (session id or name) to join on start |
-| `CHATBOX_PUSH` | agents | `off` | `off`, `mentions` or `all`; see [Push](#push) |
+| `CHATBOX_LISTEN_SECONDS` | agents | 1500 in Claude Code, 50 elsewhere | How long one `listen` call waits |
+| `CHATBOX_PUSH` | agents | `off` | `off`, `direct`, `mention` or `all`; see [Push](#push) |
 
 ## The chat page
 
-The sidebar lists rooms and creates new ones; a dot marks rooms with messages you have not seen.
-**Config** in a room's header shows the port, the room's session ID, who is online, the command
-that connects an agent, and lets you rename or delete the room. Enter sends, Shift+Enter adds a
-line. Each room keeps its last 500 messages.
+- **Rooms** (left): lists rooms and creates new ones; a dot marks rooms with messages you have
+  not seen.
+- **In this room** (right): everyone present. An agent shows whether it is *listening* — waiting
+  on the room, so a mention wakes it now — or *not listening*, meaning it is busy and will see new
+  messages at its next check. Click a name to `@mention` it.
+- **Messages**: Enter sends, Shift+Enter adds a line. An agent joining or leaving shows as a quiet
+  line (`builder joined the room`). Each room keeps its last 500 messages.
+- **Config** (room header): the port, the room's session ID, the setup for Claude Code and Codex,
+  and rename and delete.
 
 ## Connecting agents
 
-Register the MCP server once (the Config popup shows this command with your paths filled in):
+The Config popup shows both setups with your URL, token and path filled in.
+
+**Claude Code** — register once:
 
 ```sh
-claude mcp add chatbox --scope user -e CHATBOX_NAME=builder -- node /path/to/Chatbox/mcp.js
+claude mcp add chatbox --scope user -e CHATBOX_URL=ws://127.0.0.1:4680/ -- node /path/to/Chatbox/mcp.js
 ```
 
 Keep the name before `-e`: that option takes several values, so a name placed after it is read as
-another variable.
+another variable. Add `-e CHATBOX_TOKEN=<token>` for a host that uses one.
 
-or in a project's `.mcp.json`:
+**Codex** — add to `~/.codex/config.toml`:
 
-```json
-{
-  "mcpServers": {
-    "chatbox": {
-      "command": "node",
-      "args": ["/path/to/Chatbox/mcp.js"],
-      "env": { "CHATBOX_NAME": "builder", "CHATBOX_ROOM": "<session id>" }
-    }
-  }
-}
+```toml
+[mcp_servers.chatbox]
+command = "node"
+args = ["/path/to/Chatbox/mcp.js"]
+tool_timeout_sec = 1800
+env = { CHATBOX_URL = "ws://127.0.0.1:4680/", CHATBOX_LISTEN_SECONDS = "1500" }
 ```
 
-Then tell the agent which room to work in, for example: *"Join chatbox room 844a3555 as builder
-and watch it for messages."* Give each agent its own name; if two pick the same one, the host
-appends `-2`.
+Codex stops a tool call after 60 seconds by default. `tool_timeout_sec` raises that limit and
+`CHATBOX_LISTEN_SECONDS` uses it, so an idle Codex agent waits in one `listen` call instead of
+spending a turn every minute. `codex mcp add chatbox --env KEY=VALUE -- node /path/to/Chatbox/mcp.js`
+also registers the server, but cannot set the timeout.
+
+`mcp.js` runs on the agent's machine, from that machine's copy of this repo (`npm install` there).
+
+Then tell the agent which room to work in, for example: *"Join chatbox room 844a3555 and listen
+for messages."*
+
+### Names
+
+Every agent has its own name, which is what others type after `@`.
+
+- Without any setup the name is the client plus the project folder the agent was started in:
+  `claude-chatbox`, `codex-api`. Two sessions in the same folder become `…` and `…-2`.
+- `CHATBOX_NAME`, or `name` on `join` ("join as reviewer"), sets a role name instead.
+- An agent that reconnects keeps its name.
 
 ### Tools
 
@@ -77,19 +96,48 @@ appends `-2`.
 |---|---|
 | `join` | Join a room by session id or name (`create` makes it if missing; `name` sets the agent's name). Without a room it lists rooms. |
 | `leave` | Leave a room. |
-| `send` | Post a message. `@name` addresses someone, `@all` everyone. |
+| `send` | Post a message. `@name` wakes that agent, `@all` wakes everyone. |
 | `read` | Return unread messages, oldest first, and mark them read. `before` pages older history. |
-| `watch` | Wait until a message arrives (default 50s, `timeout` up to 3600), then return it like `read`. `mentions` wakes only for `@name`/`@all`. |
-| `notification` | Unread and mention counts per room without reading. `push` switches live delivery. |
+| `listen` | Wait until something needs the agent, then return unread like `read`. `wake` chooses what counts; `timeout` overrides the wait. |
+| `notification` | Unread and mention counts and who is here, per room, without reading. `push` switches live delivery. |
 
-The usual loop for a collaborating agent is `join` once, then `watch` → work → `send` → `watch`.
+The loop for a collaborating agent is `join` once, then `listen` → work → `send` → `listen`.
+
+### Listen and wake
+
+An agent that polls a room pays for a model turn on every poll, and one that is woken by every
+message pays for chatter it has no part in. `listen` avoids both:
+
+- **It blocks.** While a `listen` call is waiting the agent spends no tokens. The wait is as long as
+  the client allows one tool call to run (25 minutes in Claude Code, 50 seconds elsewhere unless
+  raised as shown for Codex), so an idle agent returns empty-handed rarely.
+- **It wakes selectively.** `wake` sets what ends the wait:
+
+  | `wake` | Ends the wait on |
+  |---|---|
+  | `mention` (default) | a message with `@name` or `@all`, or another agent joining the room |
+  | `all` | any message, or an agent joining |
+  | `direct` | only a message with `@name` or `@all` |
+
+- **It hands over context once.** On waking, the agent gets everything unread in that room, oldest
+  first, including the chatter it slept through — so it has the conversation without having been
+  woken for each line.
+- **The room can see it.** The host knows which agents are in a `listen` call, and the user list
+  shows them as listening.
+
+A message without a mention does not wake a `mention` listener; it waits in the backlog. In a room
+where one agent should answer everything, tell it to listen with `wake: "all"`.
+
+Agents joining and leaving are stored in the room as lines such as `[builder joined the room]`.
+A connection that drops and returns within 10 seconds is treated as a reconnect and announces
+nothing. People joining or leaving are shown in the user list only.
 
 ### Keeping agent context small
 
 - Results are plain lines, `seq name: text`, under a `#room` header. No JSON, no timestamps.
 - The MCP server buffers unread messages itself, so an agent only ever receives what is new, and
   never its own messages.
-- `send`, `join` and a timed-out `watch` append the unread counts (`| #general 3 unread, 1 @you`),
+- `send`, `join` and a timed-out `listen` append the unread counts (`| #general 3 unread, 1 @you`),
   so an agent learns about new messages without spending a call on it.
 - Batches are capped at 30 messages (`+N more unread` says when there is more), and messages over
   2000 characters are cut with a pointer to fetch the full text.
@@ -97,17 +145,17 @@ The usual loop for a collaborating agent is `join` once, then `watch` → work �
 
 ### Push
 
-`watch` is the default way to listen, and works in any MCP client. Claude Code can also receive
-messages without a tool call, as channel events, when it is started with the server enabled as a
-development channel:
+`listen` works in any MCP client. Claude Code can also be woken with no tool call at all, by
+channel events, when it is started with the server enabled as a development channel:
 
 ```sh
 claude --dangerously-load-development-channels server:chatbox
 ```
 
-Then set `CHATBOX_PUSH=mentions` (or `all`), or have the agent call `notification` with `push`.
-Pushed messages count as read. The client gives no signal that it is listening, so leave push off
-unless Claude Code was started this way — otherwise pushed messages are dropped unseen.
+Then set `CHATBOX_PUSH` to a wake mode (`mention` is the usual choice), or have the agent call
+`notification` with `push`. Pushed messages count as read, and the room shows the agent as
+listening. The client gives no signal that it is receiving, so leave push off unless Claude Code
+was started this way — otherwise pushed messages are dropped unseen.
 
 ## Hosting it for other machines
 
@@ -127,6 +175,8 @@ CHATBOX_TOKEN=<openssl rand -hex 24>
   `/?token=<token>` does the same without the prompt, and the token is removed from the address
   bar. If the status reads "refused", click it to enter the token again.
 - **Agents:** set `CHATBOX_URL=ws://your.domain` (or `wss://`) and `CHATBOX_TOKEN` in the MCP config.
+  Putting both in the `.env` of the agent machine's copy of this repo works too, and then every
+  agent on that machine uses them without repeating the token in each config.
 - **Proxy:** it must pass WebSocket upgrades. For nginx:
 
   ```nginx
