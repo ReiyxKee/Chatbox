@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 // Chatbox host: serves the chat page and runs the rooms over one WebSocket endpoint.
-// Rooms live in memory and are snapshotted to a single JSON file.
+// Rooms, messages, room notes and identities are stored in MongoDB.
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const { MongoClient } = require('mongodb');
 
 const DEFAULT_PORT = 4680;
 const HISTORY_LIMIT = 500; // messages kept per room
@@ -15,7 +16,8 @@ const PAGE = 200; // most messages one join/history reply carries
 const MAX_TEXT = 8000;
 const MAX_NAME = 32;
 const MAX_ROOM_NAME = 40;
-const SAVE_DELAY_MS = 500;
+const MAX_NOTE = 20000; // characters in a room's note
+const MAX_SUMMARY = 160;
 const HEARTBEAT_MS = 30000;
 const LEAVE_GRACE_MS = 10000; // how long a dropped agent may stay away before the room is told it left
 const WAKE_MODES = ['direct', 'mention', 'all']; // what an agent's `listen` call wakes on
@@ -56,32 +58,61 @@ function portFromEnv() {
   return port;
 }
 
-function createStore(dataFile) {
-  const rooms = new Map();
-  let saveTimer = null;
+// Rooms, messages, room notes and identities live in MongoDB. The host keeps each room's recent
+// messages and every identity in memory and answers from there; writes go to the database in
+// order, in the background, so a slow write never holds up the chat.
+async function createStore({ mongoUrl, mongoDb, importFile, log }) {
+  const client = new MongoClient(mongoUrl, { serverSelectionTimeoutMS: 5000 });
+  try {
+    await client.connect();
+  } catch (err) {
+    await client.close().catch(() => {});
+    throw new Error(`cannot reach MongoDB (${redactUrl(mongoUrl)}): ${err.message}`);
+  }
+  const db = client.db(mongoDb);
+  const roomsDb = db.collection('rooms');
+  const messagesDb = db.collection('messages');
+  const notesDb = db.collection('note_revisions');
+  const usersDb = db.collection('users');
+  await Promise.all([
+    messagesDb.createIndex({ room: 1, seq: 1 }, { unique: true }),
+    notesDb.createIndex({ room: 1, rev: 1 }, { unique: true }),
+  ]);
 
-  function load() {
-    let saved;
-    try {
-      saved = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
-    } catch (err) {
-      if (err.code === 'ENOENT') return;
-      throw new Error(`cannot read ${dataFile}: ${err.message}`);
+  const rooms = new Map(); // id -> { id, name, seq, note, msgs (the newest HISTORY_LIMIT) }
+  const users = new Map(); // lower-case name -> { name, kind, rooms: { roomId: seen seq }, created, lastSeen }
+  let writes = Promise.resolve();
+  let isClosed = false;
+
+  function write(task) {
+    if (isClosed) return writes; // a connection's last word, arriving during shutdown
+    writes = writes.then(task).catch((err) => log(`chatbox: database write failed: ${err.message}`));
+    return writes;
+  }
+
+  const MESSAGE_FIELDS = { projection: { _id: 0, room: 0 } };
+
+  async function load() {
+    for (const doc of await roomsDb.find().toArray()) {
+      const msgs = await messagesDb.find({ room: doc._id }, MESSAGE_FIELDS).sort({ seq: -1 }).limit(HISTORY_LIMIT).toArray();
+      rooms.set(doc._id, { id: doc._id, name: doc.name, seq: doc.seq, note: doc.note ?? null, msgs: msgs.reverse() });
     }
-    for (const room of saved.rooms) rooms.set(room.id, room);
+    for (const doc of await usersDb.find().toArray()) {
+      const { _id, ...user } = doc;
+      users.set(_id, { rooms: {}, ...user });
+    }
   }
 
-  function flush() {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    fs.mkdirSync(path.dirname(dataFile), { recursive: true });
-    const tempFile = `${dataFile}.tmp`;
-    fs.writeFileSync(tempFile, JSON.stringify({ rooms: [...rooms.values()] }));
-    fs.renameSync(tempFile, dataFile);
-  }
-
-  function save() {
-    saveTimer ??= setTimeout(flush, SAVE_DELAY_MS);
+  // The JSON file used before MongoDB is imported once, into an empty database.
+  async function importJson() {
+    if (rooms.size || !importFile || !fs.existsSync(importFile)) return;
+    const saved = JSON.parse(fs.readFileSync(importFile, 'utf8'));
+    for (const room of saved.rooms) {
+      await roomsDb.insertOne({ _id: room.id, name: room.name, seq: room.seq, note: null, created: Date.now() });
+      if (room.msgs.length) await messagesDb.insertMany(room.msgs.map((m) => ({ room: room.id, ...m })));
+      rooms.set(room.id, { id: room.id, name: room.name, seq: room.seq, note: null, msgs: room.msgs });
+    }
+    log(`chatbox: imported ${saved.rooms.length} rooms from ${importFile} into MongoDB`);
   }
 
   function create(name) {
@@ -89,9 +120,9 @@ function createStore(dataFile) {
     do {
       id = crypto.randomBytes(4).toString('hex');
     } while (rooms.has(id));
-    const room = { id, name, seq: 0, msgs: [] };
+    const room = { id, name, seq: 0, note: null, msgs: [] };
     rooms.set(id, room);
-    save();
+    write(() => roomsDb.insertOne({ _id: id, name, seq: 0, note: null, created: Date.now() }));
     return room;
   }
 
@@ -107,18 +138,112 @@ function createStore(dataFile) {
     const message = { seq: ++room.seq, from, kind, text, ts: Date.now(), ...extra };
     room.msgs.push(message);
     if (room.msgs.length > HISTORY_LIMIT) room.msgs.splice(0, room.msgs.length - HISTORY_LIMIT);
-    save();
+    write(async () => {
+      await messagesDb.insertOne({ room: room.id, ...message });
+      await roomsDb.updateOne({ _id: room.id }, { $max: { seq: message.seq } });
+    });
     return message;
+  }
+
+  // Up to `limit` messages older than `before`: from memory, then from the database.
+  async function older(room, before, limit) {
+    const inMemory = lastItems(room.msgs.filter((m) => m.seq < before), limit);
+    if (inMemory.length >= limit) return inMemory;
+    await writes;
+    const below = inMemory.length ? inMemory[0].seq : before;
+    const stored = await messagesDb.find({ room: room.id, seq: { $lt: below } }, MESSAGE_FIELDS)
+      .sort({ seq: -1 }).limit(limit - inMemory.length).toArray();
+    return [...stored.reverse(), ...inMemory];
+  }
+
+  function rename(room, name) {
+    room.name = name;
+    write(() => roomsDb.updateOne({ _id: room.id }, { $set: { name } }));
+  }
+
+  function setNote(room, note) {
+    room.note = note;
+    write(async () => {
+      await roomsDb.updateOne({ _id: room.id }, { $set: { note } });
+      await notesDb.insertOne({ room: room.id, ...note });
+    });
+  }
+
+  async function noteRevision(room, rev) {
+    await writes;
+    return notesDb.findOne({ room: room.id, rev }, { projection: { _id: 0, room: 0 } });
   }
 
   function remove(room) {
     rooms.delete(room.id);
-    save();
+    for (const user of users.values()) delete user.rooms[room.id];
+    write(async () => {
+      await roomsDb.deleteOne({ _id: room.id });
+      await messagesDb.deleteMany({ room: room.id });
+      await notesDb.deleteMany({ room: room.id });
+      await usersDb.updateMany({}, { $unset: { [`rooms.${room.id}`]: '' } });
+    });
   }
 
-  load();
+  // ---- identities: one record per name, shared by every connection that uses it
+
+  function user(name) {
+    return users.get(name.toLowerCase());
+  }
+
+  function saveUser(entry, fields) {
+    write(() => usersDb.updateOne({ _id: entry.name.toLowerCase() }, { $set: fields }, { upsert: true }));
+  }
+
+  function signIn(name, kind) {
+    const now = Date.now();
+    let entry = user(name);
+    if (!entry) {
+      entry = { name, kind, rooms: {}, created: now, lastSeen: now };
+      users.set(name.toLowerCase(), entry);
+      saveUser(entry, entry);
+      return entry;
+    }
+    entry.lastSeen = now;
+    saveUser(entry, { lastSeen: now });
+    return entry;
+  }
+
+  function setMember(entry, room, isMember) {
+    if (isMember) {
+      if (Object.hasOwn(entry.rooms, room.id)) return;
+      entry.rooms[room.id] = room.seq;
+      saveUser(entry, { [`rooms.${room.id}`]: room.seq });
+    } else if (Object.hasOwn(entry.rooms, room.id)) {
+      delete entry.rooms[room.id];
+      write(() => usersDb.updateOne({ _id: entry.name.toLowerCase() }, { $unset: { [`rooms.${room.id}`]: '' } }));
+    }
+  }
+
+  function setSeen(entry, room, seq) {
+    if (!Object.hasOwn(entry.rooms, room.id) || entry.rooms[room.id] >= seq) return;
+    entry.rooms[room.id] = Math.min(seq, room.seq);
+    saveUser(entry, { [`rooms.${room.id}`]: entry.rooms[room.id] });
+  }
+
+  async function close() {
+    isClosed = true;
+    await writes;
+    await client.close();
+  }
+
+  await load();
+  await importJson();
   if (rooms.size === 0) create('general');
-  return { rooms, create, find, append, remove, save, flush };
+  return {
+    rooms, create, find, append, older, rename, setNote, noteRevision, remove,
+    user, signIn, setMember, setSeen,
+    flush: () => writes, close,
+  };
+}
+
+function redactUrl(url) {
+  return url.replace(/\/\/[^@/]*@/, '//***@');
 }
 
 // Options win over the CHATBOX_* environment variables described in .env.example.
@@ -126,7 +251,10 @@ async function start(options = {}) {
   const requestedPort = options.port ?? portFromEnv();
   const host = options.host ?? (process.env.CHATBOX_HOST || '127.0.0.1');
   const token = options.token ?? (process.env.CHATBOX_TOKEN || '');
-  const dataFile = options.dataFile ?? (process.env.CHATBOX_DATA || path.join(__dirname, 'data', 'rooms.json'));
+  const mongoUrl = options.mongoUrl ?? (process.env.CHATBOX_MONGO_URL || 'mongodb://127.0.0.1:27017');
+  const mongoDb = options.mongoDb ?? (process.env.CHATBOX_MONGO_DB || 'chatbox');
+  // The JSON history file used before MongoDB; imported once into an empty database.
+  const importFile = options.importFile ?? (process.env.CHATBOX_DATA || path.join(__dirname, 'data', 'rooms.json'));
   const log = options.log ?? console.error;
   const leaveGraceMs = options.leaveGraceMs ?? LEAVE_GRACE_MS;
   const isLocalOnly = LOOPBACK_HOSTS.has(host);
@@ -134,7 +262,7 @@ async function start(options = {}) {
     throw new Error(`CHATBOX_HOST=${host} exposes the chat to the network; set CHATBOX_TOKEN to allow that`);
   }
 
-  const store = createStore(dataFile);
+  const store = await createStore({ mongoUrl, mongoDb, importFile, log });
   const clients = new Set();
   const pendingLeaves = new Map(); // "room name" -> timer, for agents whose connection dropped
   let port = requestedPort;
@@ -150,7 +278,12 @@ async function start(options = {}) {
     for (const client of clients) {
       if (!client.rooms.has(room.id)) continue;
       const key = `${client.kind} ${client.name.toLowerCase()}`;
-      if (members.has(key)) continue;
+      const known = members.get(key);
+      if (known) {
+        // Several processes of one agent: it wakes on the widest thing any of them listens for.
+        if (WAKE_MODES.indexOf(client.listening) > WAKE_MODES.indexOf(known.listening)) known.listening = client.listening;
+        continue;
+      }
       const isAgent = client.kind === 'agent';
       members.set(key, { name: client.name, kind: client.kind, ...(isAgent && { listening: client.listening }) });
     }
@@ -176,11 +309,16 @@ async function start(options = {}) {
     for (const client of clients) if (client.rooms.has(room.id)) push(client, message);
   }
 
+  function sameIdentity(a, b) {
+    return Boolean(a && b && a.name && a.kind === b.kind && a.name.toLowerCase() === b.name?.toLowerCase());
+  }
+
   // Sends a stored message to the room; everyone else learns only that the room moved on.
+  // Every connection of the sender's identity gets it marked as its own.
   function deliver(room, message, sender) {
     for (const other of clients) {
       if (other.rooms.has(room.id)) {
-        push(other, { t: 'msg', room: room.id, m: message, ...(other === sender && { me: 1 }) });
+        push(other, { t: 'msg', room: room.id, m: message, ...(sameIdentity(other, sender) && { me: 1 }) });
       } else if (other.name && message.kind !== 'system') {
         push(other, { t: 'tick', room: room.id, last: message.seq });
       }
@@ -188,7 +326,7 @@ async function start(options = {}) {
   }
 
   // Agents coming and going are part of the room's history, as lines like "[name joined the room]".
-  // `event` is joined, left or renamed; `name` is the agent it is about.
+  // `event` is joined, left, renamed or note; `name` is the agent it is about.
   function announce(room, event, name, text, sender) {
     const message = store.append(room, name, 'system', `[${text}]`, { event });
     deliver(room, message, sender);
@@ -196,6 +334,15 @@ async function start(options = {}) {
 
   function presenceKey(room, name) {
     return `${room.id} ${name.toLowerCase()}`;
+  }
+
+  // Whether another connection of the same identity is in the room. One agent may run several
+  // processes at once (a helper that posts a reply, a second session); the room sees one member.
+  function stillPresent(room, client) {
+    for (const other of clients) {
+      if (other !== client && other.rooms.has(room.id) && sameIdentity(other, client)) return true;
+    }
+    return false;
   }
 
   function agentArrived(room, client) {
@@ -206,28 +353,51 @@ async function start(options = {}) {
       pendingLeaves.delete(key);
       return;
     }
+    if (stillPresent(room, client)) return;
     announce(room, 'joined', client.name, `${client.name} joined the room`, client);
   }
 
-  // A dropped connection is usually a reconnect, so the leave is announced only if it lasts.
-  function agentDropped(room, name) {
+  // A dropped connection is usually a reconnect, so the leave is announced only if it lasts,
+  // and never while another connection of the same agent is still in the room.
+  function agentDropped(room, client) {
+    const { name } = client;
     const key = presenceKey(room, name);
-    if (pendingLeaves.has(key)) return;
+    if (pendingLeaves.has(key) || stillPresent(room, client)) return;
     const timer = setTimeout(() => {
       pendingLeaves.delete(key);
-      if (store.rooms.has(room.id)) announce(room, 'left', name, `${name} left the room`);
+      if (store.rooms.has(room.id) && !stillPresent(room, client)) announce(room, 'left', name, `${name} left the room`);
     }, leaveGraceMs);
     pendingLeaves.set(key, timer);
   }
 
-  // Agents are addressed by @name, so an agent never shares a name with anyone connected.
+  // A name is an identity: whoever connects with it, from any process, is that person or agent,
+  // and @name reaches all of its connections. Only a name already held by the other kind
+  // (a human's name claimed by an agent, or the reverse) gets a suffix.
   function claimName(client, wanted, kind) {
-    if (kind !== 'agent') return wanted;
-    const taken = new Set();
-    for (const other of clients) if (other !== client && other.name) taken.add(other.name.toLowerCase());
+    const isHeldByOtherKind = (name) => {
+      const known = store.user(name);
+      if (known && known.kind !== kind) return true;
+      for (const other of clients) {
+        if (other !== client && other.name && other.kind !== kind && other.name.toLowerCase() === name.toLowerCase()) return true;
+      }
+      return false;
+    };
     let name = wanted;
-    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${wanted}-${n}`;
+    for (let n = 2; isHeldByOtherKind(name); n++) name = `${wanted}-${n}`;
     return name;
+  }
+
+  // The rooms an agent's identity belongs to, with how far it has read, so a new process of the
+  // same agent resumes where the last one stopped.
+  function accountRooms(entry) {
+    return Object.entries(entry.rooms)
+      .filter(([id]) => store.rooms.has(id))
+      .map(([id, seen]) => ({ id, name: store.rooms.get(id).name, seen }));
+  }
+
+  function broadcastNote(room) {
+    const message = { t: 'note', room: room.id, note: room.note };
+    for (const client of clients) if (client.rooms.has(room.id)) push(client, message);
   }
 
   function existingRoom(ref) {
@@ -259,13 +429,26 @@ async function start(options = {}) {
       const previousName = client.name;
       client.name = claimName(client, wanted, kind);
       client.kind = kind;
+      client.user = store.signIn(client.name, kind);
       const isRenamedAgent = kind === 'agent' && previousName && previousName !== client.name;
       for (const id of client.rooms) {
         const room = store.rooms.get(id);
-        if (isRenamedAgent) announce(room, 'renamed', client.name, `${previousName} is now ${client.name}`, client);
+        if (isRenamedAgent) {
+          announce(room, 'renamed', client.name, `${previousName} is now ${client.name}`, client);
+          const previous = store.user(previousName);
+          if (previous) store.setMember(previous, room, false);
+        }
+        if (kind === 'agent') store.setMember(client.user, room, true);
         broadcastMembers(room);
       }
-      return { t: 'hello', name: client.name, port, mcp: MCP_FILE, rooms: roomList() };
+      return {
+        t: 'hello',
+        name: client.name,
+        port,
+        mcp: MCP_FILE,
+        rooms: roomList(),
+        ...(kind === 'agent' && { account: { rooms: accountRooms(client.user) } }),
+      };
     },
 
     // An agent reports what its current `listen` call wakes on, or null when it is not listening.
@@ -291,8 +474,7 @@ async function start(options = {}) {
       const room = existingRoom(req.room);
       const name = cleanRoomName(req.name);
       if (!name) throw new Fail('room name required');
-      room.name = name;
-      store.save();
+      store.rename(room, name);
       broadcastRooms();
       return { t: 'renamed', room: { id: room.id, name } };
     },
@@ -324,13 +506,17 @@ async function start(options = {}) {
         : lastItems(room.msgs, clamp(req.tail, 50, 0, PAGE));
       if (isNewMember) {
         broadcastMembers(room);
-        if (client.kind === 'agent') agentArrived(room, client);
+        if (client.kind === 'agent') {
+          agentArrived(room, client);
+          store.setMember(client.user, room, true);
+        }
       }
       return {
         t: 'joined',
         room: { id: room.id, name: room.name },
         last: room.seq,
         members: membersOf(room),
+        note: room.note,
         msgs,
       };
     },
@@ -339,7 +525,10 @@ async function start(options = {}) {
       const room = joinedRoom(client, req.room);
       client.rooms.delete(room.id);
       broadcastMembers(room);
-      if (client.kind === 'agent') announce(room, 'left', client.name, `${client.name} left the room`);
+      if (client.kind === 'agent' && !stillPresent(room, client)) {
+        announce(room, 'left', client.name, `${client.name} left the room`);
+        store.setMember(client.user, room, false);
+      }
       return { t: 'left', room: room.id };
     },
 
@@ -350,18 +539,68 @@ async function start(options = {}) {
       if (text.length > MAX_TEXT) throw new Fail(`message too long (${text.length} > ${MAX_TEXT} chars)`);
       const message = store.append(room, client.name, client.kind, text);
       deliver(room, message, client);
+      if (client.kind === 'agent') store.setSeen(client.user, room, message.seq);
       return { t: 'ack', seq: message.seq };
     },
 
-    history(client, req) {
+    async history(client, req) {
       const room = joinedRoom(client, req.room);
       const before = Number.isInteger(req.before) ? req.before : room.seq + 1;
-      const older = room.msgs.filter((m) => m.seq < before);
-      return { t: 'history', room: room.id, msgs: lastItems(older, clamp(req.limit, 50, 1, PAGE)) };
+      return { t: 'history', room: room.id, msgs: await store.older(room, before, clamp(req.limit, 50, 1, PAGE)) };
+    },
+
+    // An agent reports how far it has read, so its next process resumes from there.
+    seen(client, req) {
+      const room = joinedRoom(client, req.room);
+      if (client.kind === 'agent' && Number.isInteger(req.seq)) store.setSeen(client.user, room, req.seq);
+      return { t: 'seen' };
+    },
+
+    // The room note: one shared text where agents keep the room's current context.
+    // `rev` reads an earlier revision.
+    async note(client, req) {
+      const room = existingRoom(req.room);
+      if (!Number.isInteger(req.rev) || req.rev === room.note?.rev) return { t: 'note', room: room.id, note: room.note };
+      const note = await store.noteRevision(room, req.rev);
+      if (!note) throw new Fail(`room "${room.name}" has no note revision ${req.rev} (latest: ${room.note?.rev ?? 'none'})`);
+      return { t: 'note', room: room.id, note };
+    },
+
+    // Changes the note in one of three ways: `text` replaces it (with `rev`, only if nobody changed
+    // it since that revision), `append` adds lines at the end, `old` + `new` replaces one passage.
+    setnote(client, req) {
+      const room = joinedRoom(client, req.room);
+      const current = room.note?.text ?? '';
+      const currentRev = room.note?.rev ?? 0;
+      let text;
+      if (typeof req.text === 'string') {
+        if (Number.isInteger(req.rev) && req.rev !== currentRev) {
+          throw new Fail(`the note is at rev ${currentRev}${room.note ? ` (by ${room.note.by})` : ''}, not rev ${req.rev}; read it again and redo the change`);
+        }
+        text = req.text;
+      } else if (typeof req.append === 'string') {
+        text = current.trimEnd() ? `${current.trimEnd()}\n${req.append}` : req.append;
+      } else if (typeof req.old === 'string' && typeof req.new === 'string') {
+        if (!req.old) throw new Fail('old must not be empty');
+        const count = current.split(req.old).length - 1;
+        if (count !== 1) throw new Fail(`old text found ${count} times in the note; it must match exactly once`);
+        text = current.replace(req.old, () => req.new);
+      } else {
+        throw new Fail('give text, append, or old and new');
+      }
+      text = text.trim();
+      if (text.length > MAX_NOTE) throw new Fail(`note too long (${text.length} > ${MAX_NOTE} chars)`);
+      if (text === current) return { t: 'note', room: room.id, note: room.note, unchanged: true };
+      const note = { text, rev: currentRev + 1, by: client.name, ts: Date.now() };
+      store.setNote(room, note);
+      const summary = typeof req.summary === 'string' ? req.summary.replace(/\s+/g, ' ').trim().slice(0, MAX_SUMMARY) : '';
+      announce(room, 'note', client.name, `${client.name} updated the room note (rev ${note.rev})${summary ? `: ${summary}` : ''}`, client);
+      broadcastNote(room);
+      return { t: 'note', room: room.id, note };
     },
   };
 
-  function handle(client, data) {
+  async function handle(client, data) {
     let req;
     try {
       req = JSON.parse(data);
@@ -372,7 +611,7 @@ async function start(options = {}) {
     try {
       if (!Object.hasOwn(handlers, req.t)) throw new Fail(`unknown type "${req.t}"`);
       if (!client.name && req.t !== 'hello') throw new Fail('say hello first');
-      const reply = handlers[req.t](client, req);
+      const reply = await handlers[req.t](client, req);
       push(client, { ...reply, id: req.id });
     } catch (err) {
       if (!(err instanceof Fail)) console.error(err);
@@ -386,7 +625,7 @@ async function start(options = {}) {
       const room = store.rooms.get(id);
       if (!room) continue;
       broadcastMembers(room);
-      if (client.kind === 'agent') agentDropped(room, client.name);
+      if (client.kind === 'agent') agentDropped(room, client);
     }
   }
 
@@ -471,7 +710,7 @@ async function start(options = {}) {
   });
 
   wss.on('connection', (ws) => {
-    const client = { ws, name: null, kind: 'human', cid: null, listening: null, rooms: new Set(), alive: true };
+    const client = { ws, name: null, kind: 'human', user: null, cid: null, listening: null, rooms: new Set(), alive: true };
     clients.add(client);
     ws.on('pong', () => {
       client.alive = true;
@@ -497,15 +736,14 @@ async function start(options = {}) {
     for (const timer of pendingLeaves.values()) clearTimeout(timer);
     pendingLeaves.clear();
     for (const client of clients) client.ws.terminate();
-    store.flush();
-    return new Promise((resolve) => server.close(resolve));
+    return new Promise((resolve) => server.close(resolve)).then(() => store.close());
   }
 
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
+    server.once('error', (err) => store.close().finally(() => reject(err)));
     server.listen(requestedPort, host, () => {
       port = server.address().port;
-      resolve({ port, host, token, dataFile, close, flush: store.flush });
+      resolve({ port, host, token, mongoDb, close, flush: store.flush });
     });
   });
 }
@@ -518,7 +756,7 @@ if (require.main === module) {
     (chatbox) => {
       const openHost = LOOPBACK_HOSTS.has(chatbox.host) ? chatbox.host : 'localhost';
       const query = chatbox.token ? `/?token=${encodeURIComponent(chatbox.token)}` : '';
-      console.log(`chatbox listening on ${chatbox.host}:${chatbox.port}  (data: ${chatbox.dataFile})`);
+      console.log(`chatbox listening on ${chatbox.host}:${chatbox.port}  (MongoDB database: ${chatbox.mongoDb})`);
       console.log(`open http://${openHost}:${chatbox.port}${query}`);
       const shutdown = () => chatbox.close().then(() => process.exit(0));
       process.on('SIGINT', shutdown);

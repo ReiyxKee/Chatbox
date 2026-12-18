@@ -17,9 +17,22 @@ const { start } = require('../server.js');
 const MCP_FILE = path.join(__dirname, '..', 'mcp.js');
 const WAIT_MS = 5000;
 
-function tempDataFile() {
-  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'chatbox-')), 'rooms.json');
+// Each test gets its own database on the MongoDB at CHATBOX_TEST_MONGO_URL, dropped at the end.
+const { MongoClient } = require('mongodb');
+const TEST_MONGO = process.env.CHATBOX_TEST_MONGO_URL || 'mongodb://127.0.0.1:27017';
+const testDatabases = [];
+function tempDb() {
+  const name = `chatbox_test_${process.pid}_${testDatabases.length}`;
+  testDatabases.push(name);
+  return name;
 }
+const noImport = path.join(os.tmpdir(), 'chatbox-no-import.json');
+const startHost = (options) => start({ mongoUrl: TEST_MONGO, importFile: noImport, ...options });
+test.after(async () => {
+  const client = await MongoClient.connect(TEST_MONGO);
+  for (const name of testDatabases) await client.db(name).dropDatabase();
+  await client.close();
+});
 
 function withTimeout(promise, what) {
   let timer;
@@ -151,7 +164,7 @@ async function agent(port, env = {}, { clientName = 'test', cwd } = {}) {
 }
 
 test('humans chat in a room; outsiders only get a tick', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile() });
+  const host = await startHost({ port: 0, mongoDb: tempDb() });
   t.after(() => host.close());
 
   const alice = await human(host.port, 'alice');
@@ -181,7 +194,7 @@ test('humans chat in a room; outsiders only get a tick', async (t) => {
 });
 
 test('rooms can be created, renamed and deleted', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile() });
+  const host = await startHost({ port: 0, mongoDb: tempDb() });
   t.after(() => host.close());
   const alice = await human(host.port, 'alice');
   t.after(() => alice.close());
@@ -217,7 +230,7 @@ function getPage(port) {
 
 test('without a token only pages served by this machine may connect', async (t) => {
   const refusals = [];
-  const host = await start({ port: 0, dataFile: tempDataFile(), log: (line) => refusals.push(line) });
+  const host = await startHost({ port: 0, mongoDb: tempDb(), log: (line) => refusals.push(line) });
   t.after(() => host.close());
 
   await assert.rejects(human(host.port, 'eve', { headers: { origin: 'http://evil.example' } }), /403/);
@@ -232,7 +245,7 @@ test('without a token only pages served by this machine may connect', async (t) 
 
 test('with a token, the token alone decides, even behind a proxy under another name', async (t) => {
   const refusals = [];
-  const host = await start({ port: 0, dataFile: tempDataFile(), token: 'secret', log: (line) => refusals.push(line) });
+  const host = await startHost({ port: 0, mongoDb: tempDb(), token: 'secret', log: (line) => refusals.push(line) });
   t.after(() => host.close());
 
   await assert.rejects(human(host.port, 'eve'), /403/);
@@ -254,7 +267,7 @@ test('with a token, the token alone decides, even behind a proxy under another n
 });
 
 test('every local address of the page leads to the bound one', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile() });
+  const host = await startHost({ port: 0, mongoDb: tempDb() });
   t.after(() => host.close());
   const get = (hostHeader, pathAndQuery = '/') => new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port: host.port, path: pathAndQuery, headers: { host: hostHeader } }, (res) => {
@@ -273,13 +286,13 @@ test('every local address of the page leads to the bound one', async (t) => {
 });
 
 test('binding beyond this machine requires a token', async () => {
-  await assert.rejects(start({ port: 0, host: '0.0.0.0', dataFile: tempDataFile(), token: '' }), /set CHATBOX_TOKEN/);
-  await assert.rejects(start({ port: 0, host: '0.0.0.0', dataFile: tempDataFile() }), /set CHATBOX_TOKEN/);
+  await assert.rejects(startHost({ port: 0, host: '0.0.0.0', mongoDb: tempDb(), token: '' }), /set CHATBOX_TOKEN/);
+  await assert.rejects(startHost({ port: 0, host: '0.0.0.0', mongoDb: tempDb() }), /set CHATBOX_TOKEN/);
 });
 
 test('history survives a restart', async (t) => {
-  const dataFile = tempDataFile();
-  const first = await start({ port: 0, dataFile });
+  const mongoDb = tempDb();
+  const first = await startHost({ port: 0, mongoDb });
   const alice = await human(first.port, 'alice');
   alice.send({ t: 'join', room: 'general' });
   await alice.next('joined');
@@ -287,7 +300,7 @@ test('history survives a restart', async (t) => {
   alice.close();
   await first.close();
 
-  const second = await start({ port: 0, dataFile });
+  const second = await startHost({ port: 0, mongoDb });
   t.after(() => second.close());
   const bob = await human(second.port, 'bob');
   t.after(() => bob.close());
@@ -297,7 +310,7 @@ test('history survives a restart', async (t) => {
 });
 
 test('an agent joins, reads, listens and sends through MCP', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile() });
+  const host = await startHost({ port: 0, mongoDb: tempDb() });
   t.after(() => host.close());
   const alice = await human(host.port, 'alice');
   const bot = await agent(host.port);
@@ -306,7 +319,7 @@ test('an agent joins, reads, listens and sends through MCP', async (t) => {
   assert.equal(bot.init.result.protocolVersion, '2025-06-18');
   assert.deepEqual(bot.init.result.capabilities.experimental, { 'claude/channel': {} });
   const { tools } = (await bot.rpc('tools/list')).result;
-  assert.deepEqual(tools.map((tool) => tool.name), ['join', 'leave', 'send', 'read', 'listen', 'notification']);
+  assert.deepEqual(tools.map((tool) => tool.name), ['join', 'leave', 'send', 'read', 'listen', 'note', 'notification']);
 
   assert.match((await bot.tool('read')).text, /no room joined/);
   assert.match((await bot.tool('join')).text, /^you are agent \| rooms:\n[0-9a-f]{8} general: 0 online, 0 msgs$/);
@@ -316,7 +329,7 @@ test('an agent joins, reads, listens and sends through MCP', async (t) => {
   await alice.say(room.id, 'before the agent arrived');
 
   const joined = await bot.tool('join', { room: room.id, name: 'builder' });
-  assert.equal(joined.text, `joined #general (${room.id}) as builder | here: alice | 1 unread`);
+  assert.equal(joined.text, `joined #general (${room.id}) as builder | here: alice | 1 unread\n#general has no note yet. Start one with note text=... : goal, decisions, who does what, status.`);
   const arrival = await alice.message(2);
   assert.deepEqual([arrival.kind, arrival.event, arrival.from, arrival.text], ['system', 'joined', 'builder', '[builder joined the room]']);
   assert.equal((await bot.tool('notification')).text, '#general 1 unread | here: alice\npush=off');
@@ -362,13 +375,13 @@ test('an agent joins, reads, listens and sends through MCP', async (t) => {
   const missing = await bot.tool('join', { room: 'nope' });
   assert.equal(missing.isError, true);
   assert.equal(missing.text, `no room "nope". rooms: general (${room.id})`);
-  assert.match((await bot.tool('join', { room: 'side', create: true })).text, /^joined #side \([0-9a-f]{8}\) as builder \| here: nobody else \| 0 unread$/);
+  assert.match((await bot.tool('join', { room: 'side', create: true })).text, /^joined #side \([0-9a-f]{8}\) as builder \| here: nobody else \| 0 unread\n#side has no note yet/);
   assert.match((await bot.tool('send', { text: 'which room?' })).text, /several rooms joined \(general, side\); pass room/);
   assert.equal((await bot.tool('leave', { room: 'side' })).text, 'left #side');
 });
 
 test('agents joining and leaving are announced, and a join wakes listeners', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile(), leaveGraceMs: 80 });
+  const host = await startHost({ port: 0, mongoDb: tempDb(), leaveGraceMs: 80 });
   t.after(() => host.close());
   const alice = await human(host.port, 'alice');
   const builder = await agent(host.port, { CHATBOX_NAME: 'builder' });
@@ -386,7 +399,7 @@ test('agents joining and leaving are announced, and a join wakes listeners', asy
   await alice.listeningModeOf('builder', 'mention');
   assert.equal(
     (await reviewer.tool('join', { room: room.id })).text,
-    `joined #general (${room.id}) as reviewer | here: alice, builder[listening] | 1 unread`,
+    `joined #general (${room.id}) as reviewer | here: alice, builder[listening] | 1 unread\n#general has no note yet. Start one with note text=... : goal, decisions, who does what, status.`,
   );
   assert.equal((await listening).text, '#general\n2 [reviewer joined the room]');
 
@@ -439,7 +452,7 @@ function cuttableProxy(targetPort) {
 }
 
 test('an agent that reconnects keeps its name and is not announced again', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile(), leaveGraceMs: 4000 });
+  const host = await startHost({ port: 0, mongoDb: tempDb(), leaveGraceMs: 4000 });
   t.after(() => host.close());
   const proxy = await cuttableProxy(host.port);
   t.after(() => proxy.close());
@@ -460,7 +473,7 @@ test('an agent that reconnects keeps its name and is not announced again', async
 });
 
 test('a cancelled listen returns nothing and the server stays usable', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile() });
+  const host = await startHost({ port: 0, mongoDb: tempDb() });
   t.after(() => host.close());
   const bot = await agent(host.port);
   t.after(() => bot.close());
@@ -479,7 +492,7 @@ test('a cancelled listen returns nothing and the server stays usable', async (t)
 });
 
 test('push mode delivers waking messages as channel notifications', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile() });
+  const host = await startHost({ port: 0, mongoDb: tempDb() });
   t.after(() => host.close());
   const alice = await human(host.port, 'alice');
   // CHATBOX_PUSH=mentions is the spelling from before wake modes existed
@@ -506,14 +519,14 @@ test('push mode delivers waking messages as channel notifications', async (t) =>
 });
 
 test('an agent catches up after the host restarts', async (t) => {
-  const dataFile = tempDataFile();
-  const first = await start({ port: 0, dataFile });
+  const mongoDb = tempDb();
+  const first = await startHost({ port: 0, mongoDb });
   const bot = await agent(first.port);
   t.after(() => bot.close());
   await bot.tool('join', { room: 'general' }); // seq 1: [agent joined the room]
   await first.close();
 
-  const second = await start({ port: first.port, dataFile });
+  const second = await startHost({ port: first.port, mongoDb });
   t.after(() => second.close());
   const alice = await human(second.port, 'alice');
   t.after(() => alice.close());
@@ -526,8 +539,8 @@ test('an agent catches up after the host restarts', async (t) => {
   assert.equal((await bot.tool('listen', { timeout: 4 })).text, '#general\n3 alice: @agent sent while you were offline');
 });
 
-test('each agent gets its own name from its client and project folder', async (t) => {
-  const host = await start({ port: 0, dataFile: tempDataFile() });
+test('each agent gets a default name from its client and project folder', async (t) => {
+  const host = await startHost({ port: 0, mongoDb: tempDb() });
   t.after(() => host.close());
   const projects = fs.mkdtempSync(path.join(os.tmpdir(), 'chatbox-projects-'));
   const folder = (name) => {
@@ -543,7 +556,7 @@ test('each agent gets its own name from its client and project folder', async (t
   t.after(() => [claude, sameProject, codex].forEach((client) => client.close()));
 
   assert.equal(await whoAmI(claude), 'claude-my-project');
-  assert.equal(await whoAmI(sameProject), 'claude-my-project-2'); // a second session in the same folder
+  assert.equal(await whoAmI(sameProject), 'claude-my-project'); // the same agent, from a second process
   assert.equal(await whoAmI(codex), 'codex-api');
 
   // a role name given on join replaces the default, and the room is told
@@ -551,4 +564,108 @@ test('each agent gets its own name from its client and project folder', async (t
   assert.match((await codex.tool('join', { name: '@Lead Dev' })).text, /^you are Lead-Dev \|/);
   assert.equal((await claude.tool('join', { room: 'general' })).text.includes('here: Lead-Dev[agent]'), true);
   assert.equal((await claude.tool('read')).text, '#general\n1 [codex-api joined the room]\n2 [codex-api is now Lead-Dev]');
+});
+
+test('one agent in several processes is one member of the room', async (t) => {
+  const host = await startHost({ port: 0, mongoDb: tempDb(), leaveGraceMs: 80 });
+  t.after(() => host.close());
+  const alice = await human(host.port, 'alice');
+  const main = await agent(host.port, { CHATBOX_NAME: 'Codex' });
+  t.after(() => [alice, main].forEach((client) => client.close()));
+
+  alice.send({ t: 'join', room: 'general' });
+  const { room } = await alice.next('joined');
+  await main.tool('join', { room: room.id }); // seq 1: [Codex joined the room]
+  const listening = main.tool('listen', { timeout: 20 });
+  await alice.listeningModeOf('Codex', 'mention');
+
+  // a short-lived helper process signs in as the same agent, replies, and exits
+  const helper = await agent(host.port, { CHATBOX_NAME: 'Codex' });
+  assert.match((await helper.tool('join', { room: room.id })).text, /^joined #general \(\w+\) as Codex \| here: alice \|/);
+  assert.equal((await helper.tool('send', { text: 'reply from the helper' })).text, 'sent 2 to #general');
+  helper.close();
+  await alice.say(room.id, '@Codex thanks');
+  assert.equal((await listening).text, '#general\n3 alice: @Codex thanks'); // its own reply is not news to it
+
+  alice.send({ t: 'join', room: room.id });
+  const view = await alice.next('joined');
+  assert.deepEqual(view.members.map((member) => member.name), ['alice', 'Codex']);
+  await new Promise((resolve) => setTimeout(resolve, 200)); // past the leave grace period
+  const history = (await main.tool('read', { before: 10 })).text;
+  assert.equal(history, '#general (history)\n1 [Codex joined the room]\n2 Codex: reply from the helper\n3 alice: @Codex thanks');
+
+  // an agent cannot take a human's name
+  const impostor = await agent(host.port, { CHATBOX_NAME: 'alice' });
+  t.after(() => impostor.close());
+  assert.match((await impostor.tool('join')).text, /^you are alice-2 \|/);
+});
+
+test('a new process of an agent resumes its rooms from where it last read', async (t) => {
+  const host = await startHost({ port: 0, mongoDb: tempDb(), leaveGraceMs: 80 });
+  t.after(() => host.close());
+  const alice = await human(host.port, 'alice');
+  t.after(() => alice.close());
+  alice.send({ t: 'join', room: 'general' });
+  const { room } = await alice.next('joined');
+
+  const first = await agent(host.port, { CHATBOX_NAME: 'builder' });
+  await first.tool('join', { room: room.id }); // seq 1
+  await alice.say(room.id, 'read by the first process'); // seq 2
+  await first.settle('#general 1 unread | here: alice\npush=off');
+  assert.equal((await first.tool('read')).text, '#general\n2 alice: read by the first process');
+  first.close();
+  await alice.until('msg', (event) => event.m.event === 'left'); // seq 3
+  await alice.say(room.id, '@builder while you were away'); // seq 4
+
+  const second = await agent(host.port, { CHATBOX_NAME: 'builder' });
+  t.after(() => second.close());
+  assert.equal((await second.tool('listen', { timeout: 4 })).text, '#general\n3 [builder left the room]\n4 alice: @builder while you were away');
+});
+
+test('the room note keeps agents in sync', async (t) => {
+  const mongoDb = tempDb();
+  const first = await startHost({ port: 0, mongoDb });
+  const alice = await human(first.port, 'alice');
+  const writer = await agent(first.port, { CHATBOX_NAME: 'writer' });
+  const other = await agent(first.port, { CHATBOX_NAME: 'other' });
+  t.after(() => [alice, writer, other].forEach((client) => client.close()));
+  alice.send({ t: 'join', room: 'general' });
+  const { room } = await alice.next('joined');
+  await writer.tool('join', { room: room.id });
+  await other.tool('join', { room: room.id });
+  await other.tool('read');
+  await writer.settle('#general 1 unread | here: alice, other[agent]\npush=off');
+  await writer.tool('read');
+
+  assert.match((await writer.tool('note')).text, /^#general has no note yet/);
+  assert.equal((await writer.tool('note', { text: 'Goal: ship v1\nStatus: idle', rev: 0, summary: 'first draft' })).text, '#general note saved at rev 1');
+  const pushed = await alice.next('note');
+  assert.deepEqual([pushed.note.text, pushed.note.rev, pushed.note.by], ['Goal: ship v1\nStatus: idle', 1, 'writer']);
+  assert.equal((await alice.until('msg', (event) => event.m.event === 'note')).m.text, '[writer updated the room note (rev 1): first draft]');
+
+  // the other agent hears about it in passing, and reads it
+  await other.settle('#general 1 unread | here: alice, writer[agent]\npush=off');
+  assert.equal((await other.tool('send', { text: 'hi' })).text, 'sent 4 to #general | #general 1 unread, #general note changed (rev 1 by writer): call note');
+  assert.match((await other.tool('note')).text, /^#general note rev 1, by writer just now:\nGoal: ship v1\nStatus: idle/);
+  assert.equal((await other.tool('send', { text: 'got it' })).text, 'sent 5 to #general | #general 1 unread');
+  await other.tool('read');
+
+  // small edits without rewriting it, and stale whole rewrites are refused
+  assert.equal((await other.tool('note', { old: 'Status: idle', new: 'Status: parser in progress (other)' })).text, '#general note saved at rev 2');
+  assert.equal((await other.tool('note', { append: 'Decision: JSON over YAML' })).text, '#general note saved at rev 3');
+  const stale = await writer.tool('note', { text: 'overwrite', rev: 1 });
+  assert.deepEqual([stale.isError, stale.text], [true, 'the note is at rev 3 (by other), not rev 1; read it again and redo the change']);
+  assert.equal((await writer.tool('note', { old: 'nowhere', new: 'x' })).text, 'old text found 0 times in the note; it must match exactly once');
+  assert.match((await writer.tool('note', { rev: 1 })).text, /^#general note rev 1 \(old; latest is rev 3\), by writer/);
+  await first.close();
+
+  // it survives a restart, and an agent arriving gets it with the join
+  const second = await startHost({ port: 0, mongoDb });
+  t.after(() => second.close());
+  const late = await agent(second.port, { CHATBOX_NAME: 'late' });
+  t.after(() => late.close());
+  assert.match(
+    (await late.tool('join', { room: room.id })).text,
+    /\n#general note rev 3, by other .*:\nGoal: ship v1\nStatus: parser in progress \(other\)\nDecision: JSON over YAML$/,
+  );
 });

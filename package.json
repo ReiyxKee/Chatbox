@@ -12,12 +12,13 @@
   "scripts": {
     "start": "node server.js",
     "mcp": "node mcp.js",
-    "test": "node --test test/"
+    "test": "node --test test/*.test.js"
   },
   "engines": {
     "node": ">=20.12"
   },
   "dependencies": {
+    "mongodb": "^7.10.1",
     "ws": "^8.23.3"
   }
 }

@@ -80,6 +80,10 @@
   pre { padding: 8px; margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   dialog footer { display: flex; justify-content: space-between; margin-top: 16px; }
   .danger { color: var(--danger); border-color: var(--danger); }
+  #note-text { width: 100%; min-height: 50dvh; resize: vertical; font: 13px/1.5 ui-monospace, monospace; }
+  #note-dialog footer { align-items: center; gap: 8px; }
+  #note-dialog footer .dim { flex: 1; }
+  #note-open.changed { border-color: var(--mine); color: var(--mine); }
 </style>
 </head>
 <body>
@@ -98,6 +102,7 @@
   <header>
     <div class="title"><strong id="room-name">No room</strong> <span id="room-meta" class="dim"></span></div>
     <span id="status" class="dim">connecting…</span>
+    <button id="note-open" disabled title="Shared context the agents keep up to date">Room note</button>
     <button id="config-open" disabled>Config</button>
   </header>
   <div id="log">
@@ -142,6 +147,18 @@
   </footer>
 </dialog>
 
+<dialog id="note-dialog">
+  <h2>Room note <span id="note-meta" class="dim"></span></h2>
+  <p class="dim">The room's shared context: goal, decisions, who does what, status. Agents read it when they
+    join and update it as work moves, so everyone stays in sync.</p>
+  <textarea id="note-text" maxlength="20000" placeholder="No note yet. Write the room's goal, decisions, owners and status."></textarea>
+  <footer>
+    <span id="note-status" class="dim"></span>
+    <button id="note-close">Close</button>
+    <button id="note-save">Save</button>
+  </footer>
+</dialog>
+
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
@@ -170,6 +187,9 @@ const state = {
   current: location.hash.slice(1) || null, // room the user is looking at
   joinedId: null,                          // room this connection has joined
   members: [],
+  note: null,       // the current room's note: { text, rev, by, ts } or null
+  noteBase: 0,      // revision the note editor started from
+  noteSeen: JSON.parse(localStorage.getItem('chatbox.noteSeen') || '{}'), // room id -> rev viewed
   oldestSeq: null,
   port: location.port,
   mcpFile: 'mcp.js',
@@ -243,6 +263,8 @@ const handlers = {
     }
     state.joinedId = message.room.id;
     state.members = message.members;
+    state.note = message.note;
+    renderNote();
     clearLog();
     for (const m of message.msgs) $('log').append(messageNode(m));
     state.oldestSeq = message.msgs.length ? message.msgs[0].seq : null;
@@ -267,6 +289,13 @@ const handlers = {
     room.last = message.last;
     renderRooms();
   },
+  note(message) {
+    if (message.room !== state.current) return;
+    if (message.id === NOTE_SAVE_ID) $('note-status').textContent = message.unchanged ? 'No changes' : 'Saved';
+    if (!message.note || (state.note && state.note.rev > message.note.rev)) return;
+    state.note = message.note;
+    renderNote();
+  },
   members(message) {
     if (message.room !== state.current) return;
     state.members = message.members;
@@ -283,6 +312,10 @@ const handlers = {
     $('earlier').hidden = message.msgs.length < HISTORY_PAGE || state.oldestSeq <= 1;
   },
   err(message) {
+    if (message.id === NOTE_SAVE_ID) {
+      $('note-status').textContent = message.msg;
+      return;
+    }
     setStatus(`error: ${message.msg}`);
     setTimeout(() => setStatus('connected'), 4000);
   },
@@ -313,6 +346,8 @@ function openRoom(id) {
   state.current = id;
   state.joinedId = null;
   state.members = [];
+  state.note = null;
+  if ($('note-dialog').open) $('note-dialog').close();
   renderMembers();
   history.replaceState(null, '', `#${id}`);
   clearLog();
@@ -420,6 +455,7 @@ function renderHeader() {
   $('room-name').textContent = room ? room.name : 'No room';
   $('room-meta').textContent = room ? `${state.members.length} online` : 'create one in the sidebar';
   $('config-open').disabled = !room;
+  $('note-open').disabled = !room || state.joinedId !== state.current;
   if ($('config').open) fillConfig();
 }
 
@@ -476,6 +512,50 @@ function sendDraft() {
   send({ t: 'send', room: state.joinedId, text });
   $('draft').value = '';
   $('draft').style.height = 'auto';
+}
+
+// ---------------------------------------------------------------- room note
+
+const NOTE_SAVE_ID = 'note-save';
+
+function noteMeta(note) {
+  if (!note) return '';
+  const when = new Date(note.ts).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+  return `rev ${note.rev} · ${note.by} · ${when}`;
+}
+
+// The header button lights up when someone changed the note since this browser last opened it.
+// An open editor follows the note live unless the user has unsaved edits.
+function renderNote() {
+  const note = state.note;
+  const isChanged = Boolean(note && note.rev > (state.noteSeen[state.current] ?? 0));
+  $('note-open').classList.toggle('changed', isChanged);
+  $('note-open').textContent = isChanged ? 'Room note •' : 'Room note';
+  renderHeader();
+  if (!$('note-dialog').open) return;
+  $('note-meta').textContent = noteMeta(note);
+  const isDirty = $('note-text').value.trim() !== (state.noteBaseText ?? '').trim();
+  const isMySave = note && note.by === state.name && note.text === $('note-text').value.trim();
+  if ((!isDirty || isMySave) && note && note.rev !== state.noteBase) loadNoteIntoEditor();
+  else if (isDirty && note && note.rev !== state.noteBase) {
+    $('note-status').textContent = `${note.by} saved rev ${note.rev} while you were editing; saving will be refused — copy your text and reopen`;
+  }
+  markNoteSeen();
+}
+
+function loadNoteIntoEditor() {
+  state.noteBase = state.note?.rev ?? 0;
+  state.noteBaseText = state.note?.text ?? '';
+  $('note-text').value = state.noteBaseText;
+  $('note-meta').textContent = noteMeta(state.note);
+}
+
+function markNoteSeen() {
+  if (!state.note) return;
+  state.noteSeen[state.current] = state.note.rev;
+  localStorage.setItem('chatbox.noteSeen', JSON.stringify(state.noteSeen));
+  $('note-open').classList.remove('changed');
+  $('note-open').textContent = 'Room note';
 }
 
 // ---------------------------------------------------------------- config popup
@@ -566,6 +646,21 @@ $('config-open').onclick = () => {
 };
 
 $('cfg-close').onclick = () => $('config').close();
+
+$('note-open').onclick = () => {
+  loadNoteIntoEditor();
+  $('note-status').textContent = '';
+  $('note-dialog').showModal();
+  markNoteSeen();
+};
+
+$('note-close').onclick = () => $('note-dialog').close();
+
+$('note-save').onclick = () => {
+  if (!state.joinedId) return;
+  $('note-status').textContent = 'Saving…';
+  send({ t: 'setnote', id: NOTE_SAVE_ID, room: state.joinedId, text: $('note-text').value, rev: state.noteBase, summary: 'edited in the chat page' });
+};
 
 $('cfg-rename').onclick = () => {
   const name = $('cfg-name').value.trim();

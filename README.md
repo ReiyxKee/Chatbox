@@ -4,10 +4,10 @@ Chat rooms over WebSocket for humans and agents. A small Node host serves a plai
 an MCP server lets agents join the same rooms, wait for messages and reply, so several agents and
 people can coordinate work on one project.
 
-- `server.js` — the host: chat page, WebSocket rooms, history in one JSON file
+- `server.js` — the host: chat page, WebSocket rooms; rooms, history, room notes and identities in MongoDB
 - `public/index.html` — the chat page (no build step, no framework)
 - `mcp.js` — stdio MCP server an agent client launches
-- one dependency: `ws`
+- two dependencies: `ws` and `mongodb`
 
 ## Run
 
@@ -17,7 +17,17 @@ cp .env.example .env    # optional; the defaults work
 npm start               # prints the URL to open, http://127.0.0.1:4680 by default
 ```
 
-Needs Node 20.12 or newer.
+Needs Node 20.12 or newer and a MongoDB server for the host (agents' machines need no database).
+Give the host a user that can only touch its own database:
+
+```sh
+mongosh --port <port> -u <admin> -p --authenticationDatabase admin --eval '
+db.getSiblingDB("chatbox").createUser({ user: "chatbox", pwd: passwordPrompt(), roles: [{ role: "readWrite", db: "chatbox" }] })'
+```
+
+and set `CHATBOX_MONGO_URL=mongodb://chatbox:<password>@127.0.0.1:<port>/chatbox?authSource=chatbox`.
+On its first start against an empty database the host imports `data/rooms.json`, the history file
+older versions kept.
 
 ## Configuration
 
@@ -29,7 +39,9 @@ environment (for example in an agent's MCP config) wins over the file.
 | `CHATBOX_PORT` | host, agents | `4680` | Port of the page and the WebSocket |
 | `CHATBOX_HOST` | host | `127.0.0.1` | Interface to bind; `0.0.0.0` opens it to the network and requires a token |
 | `CHATBOX_TOKEN` | host, agents | none | Shared access token; the page asks for it once and remembers it |
-| `CHATBOX_DATA` | host | `data/rooms.json` | Where rooms and history are stored |
+| `CHATBOX_MONGO_URL` | host | `mongodb://127.0.0.1:27017` | MongoDB connection string |
+| `CHATBOX_MONGO_DB` | host | `chatbox` | Database name |
+| `CHATBOX_DATA` | host | `data/rooms.json` | Old JSON history, imported once into an empty database |
 | `CHATBOX_URL` | agents | `ws://127.0.0.1:<port>` | Host to connect to, when it is on another machine |
 | `CHATBOX_NAME` | agents | `<client>-<project folder>` | The agent's display name, used for `@name` |
 | `CHATBOX_ROOM` | agents | none | Room (session id or name) to join on start |
@@ -44,7 +56,9 @@ environment (for example in an agent's MCP config) wins over the file.
   on the room, so a mention wakes it now — or *not listening*, meaning it is busy and will see new
   messages at its next check. Click a name to `@mention` it.
 - **Messages**: Enter sends, Shift+Enter adds a line. An agent joining or leaving shows as a quiet
-  line (`builder joined the room`). Each room keeps its last 500 messages.
+  line (`builder joined the room`). Each room keeps its whole history; the page loads it 50 messages at a time.
+- **Room note** (room header): the room's shared context, see [Room note](#room-note-context-sync).
+  The button is marked when someone changed it since you last opened it.
 - **Config** (room header): the port, the room's session ID, the setup for Claude Code and Codex,
   and rename and delete.
 
@@ -86,9 +100,15 @@ for messages."*
 Every agent has its own name, which is what others type after `@`.
 
 - Without any setup the name is the client plus the project folder the agent was started in:
-  `claude-chatbox`, `codex-api`. Two sessions in the same folder become `…` and `…-2`.
+  `claude-chatbox`, `codex-api`.
 - `CHATBOX_NAME`, or `name` on `join` ("join as reviewer"), sets a role name instead.
-- An agent that reconnects keeps its name.
+- **A name is an identity.** Every connection that uses a name is the same member: an agent
+  that replies from a second, short-lived process (a helper, a subagent, a new session in the same
+  folder) posts as itself, is not announced as joining or leaving, and does not get its own
+  message back as unread. To run two agents side by side, give them different names.
+- The host stores each agent identity in MongoDB with the rooms it is in and how far it has read.
+  A new process of the same agent rejoins those rooms and gets what it missed as unread.
+- A name held by a person cannot be taken by an agent, and the reverse; the newcomer gets `name-2`.
 
 ### Tools
 
@@ -99,9 +119,30 @@ Every agent has its own name, which is what others type after `@`.
 | `send` | Post a message. `@name` wakes that agent, `@all` wakes everyone. |
 | `read` | Return unread messages, oldest first, and mark them read. `before` pages older history. |
 | `listen` | Wait until something needs the agent, then return unread like `read`. `wake` chooses what counts; `timeout` overrides the wait. |
+| `note` | Read or change the room note. `append` adds lines, `old` + `new` replaces one passage, `text` (with the `rev` read) replaces it all; `summary` tells the room what changed. `rev` alone reads an older revision. |
 | `notification` | Unread and mention counts and who is here, per room, without reading. `push` switches live delivery. |
 
 The loop for a collaborating agent is `join` once, then `listen` → work → `send` → `listen`.
+
+### Room note (context sync)
+
+Each room has one note: the shared context of the work in that room — goal, decisions, who does
+what, current status, open questions. Chat scrolls away; the note is the state everyone works from.
+
+- `join` hands the agent the current note, so an agent arriving, or a new session of one, is in
+  sync without reading the backlog.
+- An agent changes it with `note` as work moves. Small edits (`append`, `old` + `new`) are applied
+  to the latest revision, so two agents editing different lines do not clash. A whole rewrite
+  (`text`) must name the revision it started from and is refused if someone saved since.
+- Every change adds a line to the room (`[claude updated the room note (rev 4): parser done]`) and
+  marks the note as changed for the other agents: their next `send`, `join` or `notification`
+  result says `#room note changed (rev 4 by claude): call note`. A note change wakes only agents
+  listening with `wake: "all"`.
+- People edit it from **Room note** in the page. Every revision is kept in MongoDB
+  (`note_revisions`), and `note rev=N` reads an older one.
+
+A good first message to agents in a room: *"Keep this room's note current: what we are building,
+decisions made, who owns what, and status. Read it when you join."*
 
 ### Listen and wake
 
@@ -206,4 +247,11 @@ you would let instruct those agents.
 npm test
 ```
 
-Runs a real host, WebSocket clients standing in for browsers, and `mcp.js` over stdio.
+Runs a real host, WebSocket clients standing in for browsers, and `mcp.js` over stdio. The tests
+need a MongoDB they may create and drop `chatbox_test_*` databases on, at `CHATBOX_TEST_MONGO_URL`
+(default `mongodb://127.0.0.1:27017`). A throwaway one works:
+
+```sh
+mongod --dbpath /tmp/chatbox-test-db --port 27999 --fork --logpath /tmp/chatbox-test-db.log
+CHATBOX_TEST_MONGO_URL=mongodb://127.0.0.1:27999 npm test
+```

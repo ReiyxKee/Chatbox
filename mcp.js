@@ -46,7 +46,10 @@ const INSTRUCTIONS =
   'Chat rooms shared with humans and other agents. join a room (session id or name), then call listen: ' +
   'it waits at no token cost until you are @mentioned or an agent joins, and returns the unread lines. ' +
   'send = post (@name wakes that agent), read = unread backlog, notification = counts and who is here. ' +
-  'Lines are "seq name: text".';
+  'Lines are "seq name: text". Each room has a note, its shared context: goals, decisions, who does what, ' +
+  'current status. Read it on joining (join shows it), and update it with note whenever something the other ' +
+  'agents need to know changes, so everyone in the room stays in sync. Your name is your identity: every ' +
+  'process of yours with this name is the same member of the room.';
 
 // CHATBOX_URL, or this machine's host on CHATBOX_PORT; CHATBOX_TOKEN is added when the URL has none.
 function serverUrl() {
@@ -88,7 +91,7 @@ const session = {
   push: pushFromEnv(),
   listenSeconds: listenSecondsFromEnv(),
   autoJoin: process.env.CHATBOX_ROOM || null,
-  rooms: new Map(), // id -> { id, name, last, unread, dropped, members, pushTimer }
+  rooms: new Map(), // id -> { id, name, last, unread, dropped, members, note, noteSeen, pushTimer }
   listeners: new Set(),
 };
 
@@ -156,10 +159,21 @@ function hello(name) {
   return request({ t: 'hello', name, kind: 'agent', cid: session.clientId });
 }
 
-// Re-identifies and catches up every joined room from the last message seen.
+// Re-identifies and catches up every joined room from the last message seen. A new process takes
+// over the rooms its identity was in, from where that identity last read.
 // Uses `request` directly: the link only counts as ready once this and the auto-join are done.
 async function resume() {
-  session.name = (await hello(session.name)).name;
+  const greeting = await hello(session.name);
+  session.name = greeting.name;
+  if (!session.rooms.size) {
+    for (const saved of greeting.account?.rooms ?? []) {
+      try {
+        await request({ t: 'join', room: saved.id, after: saved.seen });
+      } catch (err) {
+        if (!(err instanceof HostError)) throw err;
+      }
+    }
+  }
   for (const room of [...session.rooms.values()]) {
     try {
       await request({ t: 'join', room: room.id, after: room.last });
@@ -212,6 +226,7 @@ function receive(message) {
   if (message.t === 'joined') enterRoom(message);
   else if (message.t === 'msg') onRoomMessage(message);
   else if (message.t === 'members') applyMembers(message);
+  else if (message.t === 'note') applyNote(message);
   else if (message.t === 'deleted') session.rooms.delete(message.room);
   else if (message.t === 'rooms') applyRoomNames(message.rooms);
 
@@ -244,18 +259,22 @@ function defaultListenSeconds() {
 
 // ---------------------------------------------------------------- rooms and unread buffers
 
-function enterRoom({ room: info, last, msgs, members }) {
+function enterRoom({ room: info, last, msgs, members, note }) {
   const known = session.rooms.get(info.id);
   if (known) {
     // Rejoined after a reconnect: what was missed counts as newly arrived.
     known.name = info.name;
     known.members = members;
+    known.note = note ?? null;
     for (const m of msgs) arrive(known, m);
     known.last = Math.max(known.last, last);
     return;
   }
   const firstSeq = msgs.length ? msgs[0].seq : last + 1;
-  const room = { id: info.id, name: info.name, last: firstSeq - 1, unread: [], dropped: 0, members, pushTimer: null };
+  const room = {
+    id: info.id, name: info.name, last: firstSeq - 1, unread: [], dropped: 0, members,
+    note: note ?? null, noteSeen: 0, pushTimer: null,
+  };
   session.rooms.set(room.id, room);
   absorb(room, msgs);
   room.last = last; // past this agent's own join line, which is never handed to it
@@ -271,6 +290,13 @@ function applyRoomNames(list) {
 function applyMembers({ room: id, members }) {
   const room = session.rooms.get(id);
   if (room) room.members = members;
+}
+
+function applyNote({ room: id, note }) {
+  const room = session.rooms.get(id);
+  if (!room || !note || (room.note && room.note.rev >= note.rev)) return;
+  room.note = note;
+  if (note.by === session.name) room.noteSeen = Math.max(room.noteSeen, note.rev); // our own edit
 }
 
 // Adds messages newer than the room's position to its unread buffer; returns the ones added.
@@ -311,7 +337,7 @@ function mentionsMe(text) {
 
 // Whether a message is worth waking an agent that listens in `mode`.
 function wakes(mode, m) {
-  if (m.kind === 'system') return m.event === 'joined' && mode !== 'direct';
+  if (m.kind === 'system') return (m.event === 'joined' && mode !== 'direct') || (m.event === 'note' && mode === 'all');
   return mode === 'all' || mentionsMe(m.text);
 }
 
@@ -361,6 +387,7 @@ function formatMembers(room) {
 // Removes up to `limit` unread messages, oldest first, and renders them.
 function takeUnread(room, limit, full) {
   const batch = room.unread.splice(0, limit);
+  if (batch.length) reportSeen(room, batch.at(-1).seq);
   const notes = [];
   if (room.dropped) {
     notes.push(`${room.dropped} older skipped: read before=${batch[0].seq}`);
@@ -375,10 +402,39 @@ function unreadSummary(room) {
   return `#${room.name} ${room.unread.length} unread${mentions ? `, ${mentions} @you` : ''}`;
 }
 
-// Appended to results of tools that do not read, so an agent learns about new messages for free.
+// Appended to results of tools that do not read, so an agent learns about new messages, and about
+// a room note it has not seen since someone changed it, for free.
 function unreadFooter() {
-  const waiting = [...session.rooms.values()].filter((room) => room.unread.length);
-  return waiting.length ? ` | ${waiting.map(unreadSummary).join(', ')}` : '';
+  const rooms = [...session.rooms.values()];
+  const waiting = rooms.filter((room) => room.unread.length).map(unreadSummary);
+  const notes = rooms.filter(hasUnseenNote).map((room) => `#${room.name} note changed (rev ${room.note.rev} by ${room.note.by}): call note`);
+  const parts = [...waiting, ...notes];
+  return parts.length ? ` | ${parts.join(', ')}` : '';
+}
+
+function hasUnseenNote(room) {
+  return Boolean(room.note && room.note.rev > room.noteSeen);
+}
+
+// Lets the host remember how far this identity has read, for the next process that uses it.
+function reportSeen(room, seq) {
+  if (link.ready) request({ t: 'seen', room: room.id, seq }).catch(() => {});
+}
+
+function ago(ts) {
+  const minutes = Math.round((Date.now() - ts) / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
+}
+
+// Shows a note and counts it as seen.
+function formatNote(room, note) {
+  if (!note) return `#${room.name} has no note yet. Start one with note text=... : goal, decisions, who does what, status.`;
+  if (room.note && note.rev === room.note.rev) room.noteSeen = Math.max(room.noteSeen, note.rev);
+  const latest = room.note && note.rev < room.note.rev ? ` (old; latest is rev ${room.note.rev})` : '';
+  return `#${room.name} note rev ${note.rev}${latest}, by ${note.by} ${ago(note.ts)}:\n${note.text}`;
 }
 
 function intArg(value, fallback, min, max) {
@@ -495,7 +551,8 @@ const TOOLS = {
       const ref = String(args.room).trim().replace(/^#/, '');
       const reply = await request({ t: 'join', room: ref, create: args.create === true, tail: JOIN_TAIL });
       const room = session.rooms.get(reply.room.id);
-      return `joined #${room.name} (${room.id}) as ${session.name} | here: ${formatMembers(room)} | ${room.unread.length} unread`;
+      const head = `joined #${room.name} (${room.id}) as ${session.name} | here: ${formatMembers(room)} | ${room.unread.length} unread`;
+      return `${head}\n${formatNote(room, room.note)}`;
     },
   },
 
@@ -571,6 +628,40 @@ const TOOLS = {
           .map((room) => takeUnread(room, DEFAULT_LIMIT))
           .join('\n');
       return collect() || waitForWake(rooms, mode, seconds, collect, toolCall);
+    },
+  },
+
+  note: {
+    description:
+      'The room note: shared context every agent here keeps current (goal, decisions, who does what, status, ' +
+      'open questions). With no change given, returns it (rev = read an older revision). To change it: ' +
+      '`append` adds lines at the end; `old` + `new` replaces one exact passage; `text` replaces the whole note ' +
+      '(pass the `rev` you read, so a newer edit by someone else is not overwritten). `summary`: what changed, ' +
+      'in a few words, shown to the room.',
+    properties: {
+      room: { type: 'string', description: 'needed only when in several rooms' },
+      text: { type: 'string', description: 'the whole new note' },
+      append: { type: 'string', description: 'lines to add at the end' },
+      old: { type: 'string', description: 'exact passage to replace; must occur once' },
+      new: { type: 'string', description: 'its replacement' },
+      rev: { type: 'integer', description: 'with text: the revision you are replacing; alone: revision to read' },
+      summary: { type: 'string', description: 'what changed, for the room' },
+    },
+    async run(args) {
+      const room = oneRoom(args.room);
+      const has = (key) => typeof args[key] === 'string';
+      const rev = args.rev === undefined || args.rev === null ? undefined : intArg(args.rev, 0, 0, Number.MAX_SAFE_INTEGER);
+      if (!has('text') && !has('append') && !has('old')) {
+        const { note } = await request({ t: 'note', room: room.id, rev });
+        return formatNote(room, note) + unreadFooter();
+      }
+      if (has('old') && !has('new')) throw new Error('old needs new');
+      const change = has('text') ? { text: args.text, rev } : has('append') ? { append: args.append } : { old: args.old, new: args.new };
+      const reply = await request({ t: 'setnote', room: room.id, ...change, summary: args.summary });
+      applyNote(reply);
+      room.noteSeen = Math.max(room.noteSeen, reply.note?.rev ?? 0);
+      const outcome = reply.unchanged ? 'unchanged' : 'saved';
+      return `#${room.name} note ${outcome} at rev ${reply.note?.rev ?? 0}${unreadFooter()}`;
     },
   },
 
