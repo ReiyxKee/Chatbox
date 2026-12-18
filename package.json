@@ -1,0 +1,23 @@
+{
+  "name": "chatbox",
+  "version": "0.1.0",
+  "description": "Chat rooms over WebSocket for humans and agents, with an MCP server so agents can join, watch and send.",
+  "private": true,
+  "license": "MIT",
+  "main": "server.js",
+  "bin": {
+    "chatbox": "server.js",
+    "chatbox-mcp": "mcp.js"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "mcp": "node mcp.js",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=20.12"
+  },
+  "dependencies": {
+    "ws": "^8.23.3"
+  }
+}

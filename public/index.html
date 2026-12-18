@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chatbox</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --side: #f3f4f6; --line: #dfe2e7; --text: #1c1e21; --dim: #6b7280;
+    --mine: #2563eb; --mine-text: #ffffff; --theirs: #eceef1; --agent: #dff3e6; --danger: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181b; --side: #1e2024; --line: #30333a; --text: #e6e7ea; --dim: #939aa6;
+      --theirs: #2a2d33; --agent: #1d3a2a; --danger: #ef6b6b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: flex; font: 14px/1.45 system-ui, sans-serif; color: var(--text); background: var(--bg); }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 5px 10px; }
+  button:disabled { cursor: default; opacity: .5; }
+  input, textarea { border: 1px solid var(--line); background: var(--bg); border-radius: 6px; padding: 6px 8px; min-width: 0; }
+
+  aside { width: 230px; flex: none; display: flex; flex-direction: column; background: var(--side); border-right: 1px solid var(--line); }
+  aside h1 { font-size: 15px; margin: 0; padding: 14px 14px 8px; }
+  #rooms { list-style: none; margin: 0; padding: 0 6px; flex: 1; overflow-y: auto; }
+  #rooms button { width: 100%; display: flex; align-items: center; gap: 6px; text-align: left; border: 0; background: none; padding: 7px 8px; }
+  #rooms button.active { background: var(--line); font-weight: 600; }
+  #rooms .label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #rooms .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mine); }
+  #new-room { display: flex; gap: 6px; padding: 10px; border-top: 1px solid var(--line); }
+  #new-room input { flex: 1; }
+  #me { margin: 0 10px 10px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  header .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dim { color: var(--dim); font-size: 12px; }
+
+  #log { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  #earlier { align-self: center; }
+  .msg { display: flex; flex-direction: column; align-items: flex-start; }
+  .msg.mine { align-items: flex-end; }
+  .msg .meta { font-size: 11px; color: var(--dim); margin: 0 6px 2px; }
+  .bubble { max-width: min(70%, 720px); padding: 7px 11px; border-radius: 14px; background: var(--theirs); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg.agent .bubble { background: var(--agent); }
+  .msg.mine .bubble { background: var(--mine); color: var(--mine-text); }
+
+  #composer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: flex-end; }
+  #composer textarea { flex: 1; resize: none; max-height: 160px; }
+
+  dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); width: min(560px, 92vw); padding: 18px; }
+  dialog::backdrop { background: rgb(0 0 0 / .4); }
+  dialog h2 { font-size: 15px; margin: 0 0 12px; }
+  dialog dl { display: grid; grid-template-columns: 96px 1fr; gap: 8px 10px; margin: 0 0 14px; align-items: center; }
+  dialog dt { color: var(--dim); }
+  dialog dd { margin: 0; display: flex; gap: 8px; align-items: center; min-width: 0; }
+  dialog dd input { flex: 1; }
+  code, pre { font: 12px/1.5 ui-monospace, monospace; background: var(--theirs); border-radius: 5px; padding: 2px 6px; }
+  pre { padding: 8px; margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  dialog footer { display: flex; justify-content: space-between; margin-top: 16px; }
+  .danger { color: var(--danger); border-color: var(--danger); }
+</style>
+</head>
+<body>
+
+<aside>
+  <h1>Chatbox</h1>
+  <ul id="rooms"></ul>
+  <form id="new-room">
+    <input id="new-room-name" placeholder="New room name" maxlength="40" required>
+    <button>Create</button>
+  </form>
+  <button id="me" title="Change your name"></button>
+</aside>
+
+<main>
+  <header>
+    <div class="title"><strong id="room-name">No room</strong> <span id="room-meta" class="dim"></span></div>
+    <span id="status" class="dim">connecting…</span>
+    <button id="config-open" disabled>Config</button>
+  </header>
+  <div id="log">
+    <button id="earlier" hidden>Load earlier messages</button>
+  </div>
+  <form id="composer">
+    <textarea id="draft" rows="1" placeholder="Message — Enter to send, Shift+Enter for a new line" disabled></textarea>
+    <button id="send" disabled>Send</button>
+  </form>
+</main>
+
+<dialog id="config">
+  <h2>Room config</h2>
+  <dl>
+    <dt>Port</dt>
+    <dd><code id="cfg-port"></code></dd>
+    <dt>Session ID</dt>
+    <dd><code id="cfg-id"></code><button data-copy="cfg-id">Copy</button></dd>
+    <dt>Server URL</dt>
+    <dd><code id="cfg-url"></code></dd>
+    <dt>Room name</dt>
+    <dd><input id="cfg-name" maxlength="40"><button id="cfg-rename">Rename</button></dd>
+    <dt>Online</dt>
+    <dd id="cfg-members"></dd>
+  </dl>
+  <div class="dim">Connect an agent (registers the MCP server with Claude Code):</div>
+  <pre id="cfg-mcp"></pre>
+  <button data-copy="cfg-mcp">Copy command</button>
+  <div class="dim" style="margin-top:12px">Then tell the agent:</div>
+  <pre id="cfg-tell"></pre>
+  <footer>
+    <button id="cfg-delete" class="danger">Delete room</button>
+    <button id="cfg-close">Close</button>
+  </footer>
+</dialog>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const HISTORY_PAGE = 50;
+const serverUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/${location.search}`;
+
+const state = {
+  ws: null,
+  name: localStorage.getItem('chatbox.name') || '',
+  rooms: [],
+  current: location.hash.slice(1) || null, // room the user is looking at
+  joinedId: null,                          // room this connection has joined
+  members: [],
+  oldestSeq: null,
+  port: location.port,
+  mcpFile: 'mcp.js',
+  seen: JSON.parse(localStorage.getItem('chatbox.seen') || '{}'),
+};
+
+// ---------------------------------------------------------------- connection
+
+function send(message) {
+  if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(message));
+}
+
+function setStatus(text) {
+  $('status').textContent = text;
+}
+
+function connect() {
+  const ws = new WebSocket(serverUrl);
+  state.ws = ws;
+  ws.onopen = () => send({ t: 'hello', name: state.name, kind: 'human' });
+  ws.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    handlers[message.t]?.(message);
+  };
+  ws.onclose = () => {
+    state.joinedId = null;
+    setComposerEnabled(false);
+    setStatus('reconnecting…');
+    setTimeout(connect, 1500);
+  };
+}
+
+const handlers = {
+  hello(message) {
+    state.name = message.name;
+    localStorage.setItem('chatbox.name', state.name);
+    state.port = message.port;
+    state.mcpFile = message.mcp;
+    state.joinedId = null;
+    $('me').textContent = `You: ${state.name}`;
+    setStatus('connected');
+    setRooms(message.rooms);
+  },
+  rooms(message) {
+    setRooms(message.rooms);
+  },
+  created(message) {
+    openRoom(message.room.id);
+  },
+  joined(message) {
+    if (message.room.id !== state.current) {
+      send({ t: 'leave', room: message.room.id }); // the user already moved on
+      return;
+    }
+    state.joinedId = message.room.id;
+    state.members = message.members;
+    clearLog();
+    for (const m of message.msgs) $('log').append(messageNode(m));
+    state.oldestSeq = message.msgs.length ? message.msgs[0].seq : null;
+    $('earlier').hidden = !(state.oldestSeq > 1);
+    markSeen(message.room.id, message.last);
+    setComposerEnabled(true);
+    renderHeader();
+    scrollToBottom();
+  },
+  msg(message) {
+    if (message.room !== state.current) return;
+    const log = $('log');
+    const wasAtBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    log.append(messageNode(message.m));
+    markSeen(message.room, message.m.seq);
+    if (wasAtBottom || message.me) scrollToBottom();
+  },
+  tick(message) {
+    const room = state.rooms.find((entry) => entry.id === message.room);
+    if (!room) return;
+    room.last = message.last;
+    renderRooms();
+  },
+  members(message) {
+    if (message.room !== state.current) return;
+    state.members = message.members;
+    renderHeader();
+  },
+  history(message) {
+    if (message.room !== state.current) return;
+    const log = $('log');
+    const heightBefore = log.scrollHeight;
+    $('earlier').after(...message.msgs.map(messageNode));
+    log.scrollTop += log.scrollHeight - heightBefore;
+    if (message.msgs.length) state.oldestSeq = message.msgs[0].seq;
+    $('earlier').hidden = message.msgs.length < HISTORY_PAGE || state.oldestSeq <= 1;
+  },
+  err(message) {
+    setStatus(`error: ${message.msg}`);
+    setTimeout(() => setStatus('connected'), 4000);
+  },
+};
+
+// ---------------------------------------------------------------- rooms
+
+function currentRoom() {
+  return state.rooms.find((room) => room.id === state.current);
+}
+
+function setRooms(rooms) {
+  state.rooms = rooms;
+  if (!rooms.some((room) => room.id === state.joinedId)) state.joinedId = null; // it was deleted
+  const stillExists = Boolean(currentRoom());
+  if (stillExists && state.joinedId === state.current) {
+    renderRooms();
+    renderHeader();
+    return;
+  }
+  if (stillExists) openRoom(state.current);
+  else if (rooms.length) openRoom(rooms[0].id);
+  else showNoRoom();
+}
+
+function openRoom(id) {
+  if (state.joinedId && state.joinedId !== id) send({ t: 'leave', room: state.joinedId });
+  state.current = id;
+  state.joinedId = null;
+  state.members = [];
+  history.replaceState(null, '', `#${id}`);
+  clearLog();
+  setComposerEnabled(false);
+  send({ t: 'join', room: id, tail: HISTORY_PAGE });
+  renderRooms();
+  renderHeader();
+}
+
+function showNoRoom() {
+  state.current = null;
+  state.joinedId = null;
+  state.members = [];
+  history.replaceState(null, '', location.pathname + location.search);
+  if ($('config').open) $('config').close();
+  clearLog();
+  setComposerEnabled(false);
+  renderRooms();
+  renderHeader();
+}
+
+function markSeen(id, seq) {
+  state.seen[id] = seq;
+  localStorage.setItem('chatbox.seen', JSON.stringify(state.seen));
+  const room = state.rooms.find((entry) => entry.id === id);
+  if (room) room.last = Math.max(room.last, seq);
+}
+
+function renderRooms() {
+  const items = state.rooms.map((room) => {
+    const button = document.createElement('button');
+    const label = document.createElement('span');
+    label.className = 'label';
+    label.textContent = room.name;
+    button.append(label);
+    const hasUnread = room.id !== state.current && room.last > (state.seen[room.id] ?? 0);
+    if (hasUnread) {
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.title = 'New messages';
+      button.append(dot);
+    }
+    if (room.id === state.current) button.className = 'active';
+    button.onclick = () => openRoom(room.id);
+    const item = document.createElement('li');
+    item.append(button);
+    return item;
+  });
+  $('rooms').replaceChildren(...items);
+}
+
+function renderHeader() {
+  const room = currentRoom();
+  $('room-name').textContent = room ? room.name : 'No room';
+  $('room-meta').textContent = room ? `${state.members.length} online` : 'create one in the sidebar';
+  $('config-open').disabled = !room;
+  if ($('config').open) fillConfig();
+}
+
+// ---------------------------------------------------------------- messages
+
+function messageNode(m) {
+  const isMine = m.kind === 'human' && m.from === state.name;
+  const isAgent = m.kind === 'agent';
+  const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  meta.textContent = isMine ? time : `${m.from}${isAgent ? ' · agent' : ''} · ${time}`;
+
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = m.text;
+
+  const row = document.createElement('div');
+  row.className = `msg${isMine ? ' mine' : ''}${isAgent ? ' agent' : ''}`;
+  row.append(meta, bubble);
+  return row;
+}
+
+function clearLog() {
+  $('earlier').hidden = true;
+  $('log').replaceChildren($('earlier'));
+  state.oldestSeq = null;
+}
+
+function scrollToBottom() {
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function setComposerEnabled(enabled) {
+  $('draft').disabled = !enabled;
+  $('send').disabled = !enabled;
+}
+
+function sendDraft() {
+  const text = $('draft').value.trim();
+  if (!text || !state.joinedId) return;
+  send({ t: 'send', room: state.joinedId, text });
+  $('draft').value = '';
+  $('draft').style.height = 'auto';
+}
+
+// ---------------------------------------------------------------- config popup
+
+function fillConfig() {
+  const room = currentRoom();
+  if (!room) return;
+  $('cfg-port').textContent = state.port;
+  $('cfg-id').textContent = room.id;
+  $('cfg-url').textContent = serverUrl;
+  if (document.activeElement !== $('cfg-name')) $('cfg-name').value = room.name;
+  $('cfg-members').textContent =
+    state.members.map((member) => (member.kind === 'agent' ? `${member.name} (agent)` : member.name)).join(', ') || '—';
+  $('cfg-mcp').textContent =
+    // Name first: -e takes several values, so a name placed after it is read as another variable.
+    `claude mcp add chatbox --scope user -e CHATBOX_URL=${serverUrl} -- node ${state.mcpFile}`;
+  $('cfg-tell').textContent = `Join chatbox room ${room.id} and watch it for messages.`;
+}
+
+// ---------------------------------------------------------------- wiring
+
+$('new-room').onsubmit = (event) => {
+  event.preventDefault();
+  send({ t: 'create', name: $('new-room-name').value });
+  $('new-room-name').value = '';
+};
+
+$('me').onclick = () => {
+  const name = prompt('Your name', state.name)?.trim();
+  if (!name || name === state.name) return;
+  send({ t: 'hello', name, kind: 'human' });
+};
+
+$('composer').onsubmit = (event) => {
+  event.preventDefault();
+  sendDraft();
+};
+
+$('draft').onkeydown = (event) => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  sendDraft();
+};
+
+$('draft').oninput = () => {
+  $('draft').style.height = 'auto';
+  $('draft').style.height = `${$('draft').scrollHeight + 2}px`;
+};
+
+$('earlier').onclick = () => {
+  send({ t: 'history', room: state.current, before: state.oldestSeq, limit: HISTORY_PAGE });
+};
+
+$('config-open').onclick = () => {
+  fillConfig();
+  $('config').showModal();
+};
+
+$('cfg-close').onclick = () => $('config').close();
+
+$('cfg-rename').onclick = () => {
+  const name = $('cfg-name').value.trim();
+  if (name) send({ t: 'rename', room: state.current, name });
+};
+
+$('cfg-delete').onclick = () => {
+  const room = currentRoom();
+  if (!room || !confirm(`Delete room "${room.name}" and its messages?`)) return;
+  send({ t: 'delete', room: room.id });
+  $('config').close();
+};
+
+for (const button of document.querySelectorAll('[data-copy]')) {
+  button.onclick = async () => {
+    const label = button.textContent;
+    await navigator.clipboard.writeText($(button.dataset.copy).textContent);
+    button.textContent = 'Copied';
+    setTimeout(() => { button.textContent = label; }, 1200);
+  };
+}
+
+if (!state.name) {
+  state.name = prompt('Your name')?.trim() || `guest-${Math.random().toString(16).slice(2, 6)}`;
+}
+connect();
+</script>
+</body>
+</html>
